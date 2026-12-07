@@ -7,6 +7,13 @@ breaking config changes.
 
 ## [Unreleased]
 
+## [2.7.31] - 2026-12-07
+
+**The image picks up Debian security updates for OpenSSL, ffmpeg and shadow.**
+
+### Security
+- **OS packages refreshed (#688).** The 2.7.30 image ships `openssl`, `libssl3t64` and `openssl-provider-legacy` at `3.5.9-1~deb13u1`, `ffmpeg` and its libraries (`libavcodec61`, `libavformat61`, `libavfilter10`, `libavutil59`, `libavdevice61`, `libswscale8`, `libswresample5`, `libpostproc58`) at `7:7.1.5-0+deb13u1`, and `passwd` and `login.defs` at `1:4.17.4-2`. Debian has since published `3.5.10-1~deb13u1`, `7:7.1.6-0+deb13u1` and `1:4.17.4-2+deb13u1` in its security pocket. This release rebuilds against current packages, with no code change. Measured against the published artifact rather than a fresh build: `apt-get -s upgrade` inside `ghcr.io/coaxk/subarr:2.7.30` on 2026-12-07.
+
 ## [2.7.30] - 2026-11-25
 
 **Library backfill jobs carry their Sonarr and Radarr ids again, and movies with a plain `.srt` say so.**
