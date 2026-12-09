@@ -328,6 +328,12 @@ class SubgenCapabilities:
     # tags — the patch_rev scheme (v4.x) can never match a date-style tag.
     # None on older builds → the update checker won't claim an update.
     release_tag: str | None = None
+    # Whether the connected subgen runs stable-ts, read from the /status
+    # version string ("Subgen 2026.08.1, stable-ts 2.19.1, ..."). True or
+    # False only when that string was read; None means cannot tell, which
+    # is not the same as False. subarr-subgen images from 2026.12.4 on run
+    # faster-whisper alone.
+    stable_ts: bool | None = None
     # r10 capability (#202 follow-up): subgen's live CONCURRENT_TRANSCRIPTIONS
     # value — the number of transcriptions its worker pool runs at once. subarr
     # uses it as the GPU-concurrency budget that both the feeder and the arena
@@ -384,6 +390,7 @@ class SubgenCapabilities:
             "runtime_config": self.runtime_config,
             "subarr_subgen_patch_rev": self.subarr_subgen_patch_rev,
             "release_tag": self.release_tag,
+            "stable_ts": self.stable_ts,
             "concurrent_transcriptions": self.concurrent_transcriptions,
             "skip_audio_languages": self.skip_audio_languages,
             "request_ignore_forced": self.request_ignore_forced,
@@ -550,10 +557,16 @@ class SubgenClient:
         # Extract version from the body. Patched + vanilla both use the
         # 'version' key but the shape may vary across upstream versions.
         version: str | None = None
+        stable_ts: bool | None = None
         try:
             body = r.json()
             v = body.get("version")
             if isinstance(v, str) and v.startswith("Subgen "):
+                low = v.lower()
+                if "stable-ts" in low:
+                    stable_ts = True
+                elif "faster-whisper" in low:
+                    stable_ts = False
                 # 'Subgen 2026.05.3, stable-ts ...' → grab the 2026.05.3
                 rest = v[len("Subgen ") :].split(",", 1)[0].strip()
                 if rest:
@@ -692,6 +705,7 @@ class SubgenClient:
             request_ignore_forced=request_ignore_forced,
             subarr_subgen_patch_rev=patch_rev,
             release_tag=release_tag,
+            stable_ts=stable_ts,
         )
         # #577: this is a state report, not an event. The watchdog re-probes
         # every 30 s, so logging it at INFO every time wrote the same line about
