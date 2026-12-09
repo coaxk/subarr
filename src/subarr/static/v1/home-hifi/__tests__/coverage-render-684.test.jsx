@@ -39,7 +39,15 @@ afterEach(() => {
   coverageUrls = [];
 });
 
-const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+// Poll for the rendered state. A fixed sleep failed on a loaded machine.
+async function until(cond, ms = 4000) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    if (cond()) return;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  throw new Error('timed out waiting for the page to render');
+}
 
 async function render(reply) {
   coverageReply = reply;
@@ -48,7 +56,7 @@ async function render(reply) {
   const root = ReactDOM.createRoot(c);
   roots.push(root);
   root.render(React.createElement(CoveragePage));
-  await wait(300);
+  await until(() => coverageUrls.length > 0 && c.textContent.includes('(200'));
   return c;
 }
 
@@ -100,7 +108,7 @@ describe('Coverage page and rows Bazarr vouches for', () => {
     );
     expect(chip).toBeTruthy();
     chip.click();
-    await wait(300);
+    await until(() => c.textContent.includes('Movie A (2001)') && c.textContent.includes('via Bazarr: 1 shown'));
     expect(localStorage.getItem('subarr.show_via_bazarr')).toBe('1');
     expect(coverageUrls[coverageUrls.length - 1]).toContain('hide_via_bazarr=false');
     const t = c.textContent;

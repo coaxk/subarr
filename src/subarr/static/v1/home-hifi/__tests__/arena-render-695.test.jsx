@@ -7,6 +7,7 @@ import path from 'node:path';
 
 let ArenaPage;
 let healthReply;
+let healthCalls = 0;
 
 function loadVendoredReact() {
   for (const name of ['react.production.min.js', 'react-dom.production.min.js']) {
@@ -19,7 +20,7 @@ beforeAll(async () => {
   loadVendoredReact();
   const f = (url) => {
     const u = String(url);
-    if (u.startsWith('/api/integrations/health')) return healthReply();
+    if (u.startsWith('/api/integrations/health')) { healthCalls += 1; return healthReply(); }
     if (u.startsWith('/api/arena/runs')) return json({ runs: [] });
     if (u.startsWith('/api/arena/by-language')) return json({ languages: [] });
     if (u.startsWith('/api/arena/leaderboard')) return json({ leaderboard: [] });
@@ -29,17 +30,28 @@ beforeAll(async () => {
   globalThis.fetch = f; window.fetch = f;
   ({ ArenaPage } = await import('../arena.jsx'));
 });
+// Poll for the rendered state. A fixed sleep failed on a loaded machine.
+async function until(cond, ms = 4000) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    if (cond()) return;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  throw new Error('timed out waiting for the page to render');
+}
 const roots = [];
 afterEach(() => { for (const r of roots.splice(0)) r.unmount(); document.body.innerHTML = ''; });
 
-async function render(reply) {
+async function render(reply, ready = (c) => c.textContent.includes(GROUP)) {
   healthReply = reply;
+  healthCalls = 0;
   const c = document.createElement('div');
   document.body.appendChild(c);
   const root = ReactDOM.createRoot(c);
   roots.push(root);
   root.render(React.createElement(ArenaPage));
-  await new Promise((r) => setTimeout(r, 300));
+  await until(() => healthCalls > 0 && ready(c));
+  await new Promise((r) => setTimeout(r, 50));
   return c.textContent;
 }
 const GROUP = 'Advanced Stable-TS engine controls';
@@ -48,7 +60,7 @@ const NEW_NOTE = 'This subgen runs Faster-Whisper without Stable-TS, so the Stab
 
 describe('Tuning Lab reference follows the subgen stable_ts capability', () => {
   it('stable_ts false hides the group and switches the note', async () => {
-    const t = await render(() => json({ integrations: [], subgen: { reachable: true, asr_arena: true, stable_ts: false } }));
+    const t = await render(() => json({ integrations: [], subgen: { reachable: true, asr_arena: true, stable_ts: false } }), (c) => c.textContent.includes(NEW_NOTE));
     expect(t).toContain('Search & decoding');
     expect(t).not.toContain(GROUP);
     expect(t).not.toContain('Stable-TS regroup DSL/bool');
