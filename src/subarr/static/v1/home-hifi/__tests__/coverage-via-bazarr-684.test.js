@@ -200,3 +200,22 @@ describe('coverage.jsx via Bazarr wiring (#684)', () => {
     expect(coverageSource).toContain('tip={reasonTip(r)}');
   });
 });
+
+describe('storage that refuses the write', () => {
+  it('keeps the choice for this page so the chip, the tile and the request agree', async () => {
+    vi.resetModules();
+    vi.stubGlobal('localStorage', {
+      getItem: () => null,
+      setItem: () => { throw new Error('quota'); },
+      removeItem: () => { throw new Error('quota'); },
+    });
+    const m = await import('../coverage-via-bazarr.mjs');
+    expect(m.showViaBazarr()).toBe(false);
+    m.setShowViaBazarr(true);
+    expect(m.showViaBazarr()).toBe(true);
+    m.setShowViaBazarr(false);
+    expect(m.showViaBazarr()).toBe(false);
+    vi.unstubAllGlobals();
+    vi.resetModules();
+  });
+});

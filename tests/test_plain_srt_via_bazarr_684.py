@@ -895,3 +895,60 @@ def test_backfill_leaves_marked_row_out(subarr_env):
 
     out = eligible_backfill_items([_auto_item(via_bazarr=True)], AutoQueueRules(mode=MODE_AUTO_RULES))
     assert out == []
+
+
+# ── review additions: guards that the table above could not make fail ──
+
+
+def _vouch(entry, sizes, missing=None):
+    from subarr.coverage_engine import _bazarr_vouches_plain_srt
+
+    rec = {"radarrId": 1, "subtitles": [entry], "missing_subtitles": [] if missing is None else missing}
+    return _bazarr_vouches_plain_srt(rec, ["F.srt"], "F", sizes)
+
+
+def test_helper_marks_the_plain_baseline():
+    entry = {"code2": "en", "forced": False, "path": "/m/F/F.srt", "file_size": 1}
+    assert _vouch(entry, {"F.srt": 1}) == (True, None)
+
+
+def test_helper_bool_file_size_never_equals_a_one_byte_file():
+    entry = {"code2": "en", "forced": False, "path": "/m/F/F.srt", "file_size": True}
+    assert _vouch(entry, {"F.srt": 1}) == (False, None)
+
+
+@pytest.mark.parametrize("code2", ["EN", " en ", "En"])
+def test_helper_missing_english_blocks_in_any_case_or_padding(code2):
+    entry = {"code2": "en", "forced": False, "path": "/m/F/F.srt", "file_size": 1}
+    assert _vouch(entry, {"F.srt": 1}, missing=[{"code2": code2}]) == (False, None)
+
+
+def test_record_id_true_does_not_match_movie_id_one(subarr_env, media_root):
+    title = "Movie A (2001)"
+    _seed(media_root, title, f"{title}.srt")
+    lookup = _Lookup([_record(True, [_entry(title)])])
+    rows, _ = _run([_movie(1, title)], [], _verified_idx(title), bazarr_movies=lookup)
+
+    assert lookup.calls == [[1]]
+    assert _row(rows, title).via_bazarr is False
+
+
+def test_row_with_a_non_int_radarr_id_is_not_sent(subarr_env, media_root):
+    title = "Movie A (2001)"
+    _seed(media_root, title, f"{title}.srt")
+    lookup = _Lookup([_record(7, [_entry(title)])])
+    rows, _ = _run([_movie("7", title)], [], _verified_idx(title), bazarr_movies=lookup)
+
+    assert lookup.calls == []
+    assert _row(rows, title).via_bazarr is False
+
+
+def test_lookup_error_text_is_cut_to_200_characters(subarr_env, media_root):
+    from subarr.integrations import IntegrationError
+
+    title = "Movie A (2001)"
+    _seed(media_root, title, f"{title}.srt")
+    lookup = _Lookup(exc=IntegrationError("x" * 500))
+    _, sources = _run([_movie(7, title)], [], _verified_idx(title), bazarr_movies=lookup)
+
+    assert len(sources["radarr_movie_coverage"]["via_bazarr_error"]) == 200

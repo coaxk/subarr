@@ -5,7 +5,11 @@ export function viaBazarrCount(data) {
   return Number.isInteger(n) && n >= 0 ? n : 0;
 }
 
+// Set only when storage refused the write, so the toggle still works for this page.
+let memoryChoice = null;
+
 export function showViaBazarr() {
+  if (memoryChoice !== null) return memoryChoice;
   try {
     return localStorage.getItem(SHOW_VIA_BAZARR_KEY) === '1';
   } catch {
@@ -17,7 +21,10 @@ export function setShowViaBazarr(on) {
   try {
     if (on) localStorage.setItem(SHOW_VIA_BAZARR_KEY, '1');
     else localStorage.removeItem(SHOW_VIA_BAZARR_KEY);
-  } catch {}
+    memoryChoice = null;
+  } catch {
+    memoryChoice = !!on;
+  }
 }
 
 export function viaBazarrSub(baseSub, count, shown) {

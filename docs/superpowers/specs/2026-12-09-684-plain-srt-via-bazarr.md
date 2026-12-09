@@ -1,7 +1,7 @@
 # Spec: a plain .srt that Bazarr recorded as English is marked "via Bazarr" (coaxk/subarr#684)
 
 Date 2026-12-09. Base: `main` at `29b1568` (the #695 merge). Work happens on branch
-`feat/684-via-bazarr`. STATUS: decided by Judd 2026-12-09, spec-checked twice. Nothing is built.
+`feat/684-via-bazarr`. STATUS: decided by Judd 2026-12-09, spec-checked twice. BUILT 2026-12-09 on this branch; the review notes at the end of this file list what changed from the text below.
 
 Decisions (Judd, 2026-12-09):
 
@@ -425,3 +425,21 @@ Source-text assertions on `coverage.jsx` (the components are not exported): it c
 - Languages other than English for Radarr-pass rows (they hard-code `en` today).
 - A rule toggle for the auto-queue guard, and a CSV column.
 - README and changelog text (main session adds them at review).
+
+## 8. Review notes (2026-12-09, after the build and a cold review)
+
+- Rule 5 strips as well as lower-cases `code2` in `missing_subtitles`, the same as rule 4. A padded
+  `" en "` there blocks the mark.
+- `setShowViaBazarr` keeps the choice in a module variable when `localStorage` refuses the write, and
+  `showViaBazarr` reads that first, so the chip, the tile and the request agree for the life of the page.
+  The chip sets its state from `showViaBazarr()` after the write.
+- The source-text assertion in 5.2 (`test_build_coverage_wires_the_lookup`) could not fail when the
+  wiring was removed. Two test files were added that can:
+  `tests/test_via_bazarr_endpoint_684.py` (the three call sites of `_apply_filters_and_pack`, and a
+  fresh build through the real `BazarrClient` on a mock transport with real files) and
+  `__tests__/coverage-render-684.test.jsx` (the real `CoveragePage` in jsdom).
+- Guard tests were added for a `bool` `file_size`, a `bool` record id against movie id 1, a non-int row
+  id, upper-case and padded `missing_subtitles` codes, and the 200 character cut of the error text.
+- Known and left as is: `totals.via_bazarr` counts every marked row in the snapshot. When another
+  filter also drops a marked row (`only_wanted_langs`, `hide_pending_download`), the toggle reveals
+  fewer rows than the chip counts.

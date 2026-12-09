@@ -3121,7 +3121,7 @@ def _bazarr_vouches_plain_srt(
         matched.append((entry, name))
     missing = record.get("missing_subtitles")
     missing_ok = isinstance(missing, list) and not any(
-        isinstance(e, dict) and isinstance(e.get("code2"), str) and e["code2"].lower() == "en"
+        isinstance(e, dict) and isinstance(e.get("code2"), str) and e["code2"].strip().lower() == "en"
         for e in missing
     )
     if missing_ok:

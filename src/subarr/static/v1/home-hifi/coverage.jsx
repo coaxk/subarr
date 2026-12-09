@@ -554,7 +554,7 @@ function ViaBazarrChip({ count }) {
     <span
       onClick={() => {
         setShowViaBazarr(!shown);
-        setShown(!shown);
+        setShown(showViaBazarr());
         window.dispatchEvent(new CustomEvent('coverage-prefs-changed'));
       }}
       style={{ cursor: 'pointer' }}
