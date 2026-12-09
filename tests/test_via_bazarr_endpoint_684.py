@@ -174,9 +174,9 @@ def test_fresh_build_asks_bazarr_marks_the_row_and_the_default_read_hides_it(app
 
     shown = app_with_stub.get("/api/coverage?fresh=true&hide_via_bazarr=false").json()
     rows = {i["title"]: i for i in shown["items"]}
-    # The boot warm-up build can overlap this one, so the count is one or two.
-    assert _movie_lookups
-    assert all(ids == ["7", "8"] for ids in _movie_lookups)
+    # The boot warm-up build and the eager-probe refresh can run while the
+    # files are being seeded and ask for fewer ids; this build sees both rows.
+    assert ["7", "8"] in _movie_lookups
     assert rows["Movie A (2001)"]["via_bazarr"] is True
     assert rows["Movie B (2002)"]["via_bazarr"] is False
     assert rows["Movie B (2002)"]["sidecar_bazarr_lang"] == {"code2": "he", "name": "Hebrew"}
