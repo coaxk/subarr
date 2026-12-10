@@ -89,6 +89,26 @@ class BazarrClient(IntegrationClient):
         d = await self._get("/api/movies/wanted")
         return d.get("data", []) if isinstance(d, dict) else []
 
+    async def movies_by_radarr_ids(self, ids: list[int]) -> list[dict[str, Any]]:
+        """#684: GET /api/movies with the repeated `radarrid[]` parameter. The
+        parameter name was read live against Bazarr 1.6.2 on 2026-12-09 (100
+        ids and 250 ids in one request both answered in full); re-check when
+        .github/bazarr-verified-version is bumped."""
+        unique: list[int] = []
+        seen: set[int] = set()
+        for x in ids:
+            if type(x) is not int or x in seen:
+                continue
+            seen.add(x)
+            unique.append(x)
+        out: list[dict[str, Any]] = []
+        for i in range(0, len(unique), 100):
+            chunk = unique[i : i + 100]
+            d = await self._get("/api/movies", params={"radarrid[]": chunk})
+            if isinstance(d, dict) and isinstance(d.get("data"), list):
+                out.extend(d["data"])
+        return out
+
     async def episodes_history(
         self, sonarr_episode_id: int | None = None, length: int = 50
     ) -> list[dict[str, Any]]:

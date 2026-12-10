@@ -290,7 +290,7 @@ export function SubgenSetupFlow({ onComplete }) {
             <Hint>
               Currently: {current.whisper_model} / {current.transcribe_device || '—'} / {current.compute_type || '—'}
               {' '}→ recommended: {plan.model} / {plan.device} / {plan.compute_type}.
-              Tuned kwargs + regroup come baked in the subarr-subgen image.
+              Tuned kwargs come baked in the subarr-subgen image.
             </Hint>
           )}
 
