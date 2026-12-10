@@ -9,6 +9,7 @@ import { Glyph, StatusDot, LangTag, LibraryChip } from './atoms.jsx';
 import { useLanguagePicks } from './languages.mjs';
 import { propagationFailure } from './audio-lang-propagation.mjs';
 import { useTimerScope } from './lifetime-timers.mjs';
+import { viaBazarrCount, showViaBazarr, setShowViaBazarr, viaBazarrSub, viaBazarrChipLabel, reasonTip, VIA_BAZARR_TIP } from './coverage-via-bazarr.mjs';
 
 const { useState, useEffect, useMemo, useCallback } = React;
 
@@ -37,6 +38,7 @@ export function useLiveCoverage(intervalMs = 10000) {
       const params = new URLSearchParams();
       if (fresh) params.set('fresh', 'true');
       if (onlyLangs) params.set('only_wanted_langs', onlyLangs);
+      if (showViaBazarr()) params.set('hide_via_bazarr', 'false');
       const url = '/api/coverage' + (params.toString() ? '?' + params.toString() : '');
       const r = await fetch(url, { credentials: 'same-origin' });
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
@@ -131,6 +133,7 @@ function deriveReason(item) {
   // #671: bazarr_wanted marks rows from Bazarr's wanted lists (episodes and
   // movies); episode_id covers snapshots from before the flag existed.
   if (item.bazarr_wanted === true || (item.bazarr && item.bazarr.episode_id)) return 'bazarr-wanted';
+  if (item.via_bazarr === true) return 'via-bazarr';
   // #671: a plain <stem>.srt sits beside the video; its language is not in the filename.
   if (Array.isArray(item.sidecar_no_lang) && item.sidecar_no_lang.length > 0) return 'sidecar-no-lang';
   return 'no-track';
@@ -200,6 +203,8 @@ export function normalizeRow(item, idx, settleMinutes = 0) {
     // until IGNORE_IMAGE_SUBTITLES is on. Unmapped until now, so nothing
     // downstream could distinguish it.
     image_skip: !!item.image_only_subgen_will_skip,
+    via_bazarr: item.via_bazarr === true,
+    sidecar_bazarr_lang: item.sidecar_bazarr_lang || null,
     audio,
     reason: deriveReason(item),
     orig_lang: origLang,                  // ISO 639-1, e.g. 'es', 'fr'
@@ -279,6 +284,7 @@ const REASON_STYLE = {
   'embedded-only':  { fg: 'var(--warn-500)',   bg: 'rgba(245,158,11,0.08)', br: 'rgba(245,158,11,0.30)', label: 'embedded' },
   'bazarr-wanted':  { fg: 'var(--violet-400)', bg: 'rgba(139,92,246,0.10)', br: 'rgba(139,92,246,0.35)', label: 'wanted' },
   'sidecar-no-lang': { fg: 'var(--fg-1)', bg: 'var(--bg-2)', br: 'var(--bg-4)', label: 'srt no-lang' },
+  'via-bazarr':     { fg: 'var(--fg-1)', bg: 'var(--bg-2)', br: 'var(--bg-4)', label: 'via Bazarr' },
   // v1.1.1 #219: rows Bazarr can't see — file metadata lies, Bazarr's
   // "audio matches subs" heuristic excludes them silently. Distinct
   // cyan tone so they stand out from regular wanted rows in the table.
@@ -296,6 +302,7 @@ const REASON_TIPS = {
   'embedded-only':  'File has an embedded English subtitle stream but no SRT sidecar. Plex/Apple TV need the sidecar.',
   'bazarr-wanted':  "Bazarr's wanted list put this in front of us — standard pipeline.",
   'sidecar-no-lang': "A .srt file sits next to the video, but its filename has no language code, so subarr can't tell its language. If it is English, rename it to <name>.en.srt and the row clears on a later walk.",
+  'via-bazarr':     VIA_BAZARR_TIP,
   // v1.1.1 #219: distinct surface — explains *why* this row exists at all.
   'audio-mislabel': "Bazarr can't see this episode because the file's audio metadata claims English, but Sonarr says the series is in another language. Subarr surfaced it independently. Permanent fix: edit the series in Sonarr → Language Profile = the right language.",
   // v1.1.1 #219 closer: post-verification "we're done; waiting on Bazarr".
@@ -304,9 +311,9 @@ const REASON_TIPS = {
   'unmonitored':    "Series is unmonitored in Sonarr — subarr won't queue these unless you force.",
 };
 
-function ReasonChip({ r }) {
+function ReasonChip({ r, tip: tipOverride }) {
   const v = REASON_STYLE[r] || REASON_STYLE['no-track'];
-  const tip = REASON_TIPS[r];
+  const tip = tipOverride || REASON_TIPS[r];
   return (
     <span className="mono" title={tip || undefined} style={{
       display: 'inline-block', padding: '1px 7px',
@@ -452,7 +459,7 @@ function FilterChip({ children, active, onClose }) {
   );
 }
 
-const REASON_FILTERS = ['all', 'no-track', 'sidecar-no-lang', 'bazarr-wanted', 'audio-mislabel', 'awaiting-bazarr-sync', 'embedded-only', 'low-score', 'unmonitored'];
+const REASON_FILTERS = ['all', 'no-track', 'sidecar-no-lang', 'via-bazarr', 'bazarr-wanted', 'audio-mislabel', 'awaiting-bazarr-sync', 'embedded-only', 'low-score', 'unmonitored'];
 
 // Languages I care about — persisted in localStorage so it survives reloads.
 // Reads on every fetch in useLiveCoverage. Empty string = show everything
@@ -537,7 +544,28 @@ function WantedLangsChip() {
   );
 }
 
-function FilterBar({ groupBy, setGroupBy, filtered, reasonFilter, setReasonFilter, typeFilter, setTypeFilter, libraryFilter, setLibraryFilter, libraryOpts, monitoredOnly, setMonitoredOnly, search, setSearch }) {
+function ViaBazarrChip({ count }) {
+  const [shown, setShown] = React.useState(false);
+  React.useEffect(() => {
+    setShown(showViaBazarr());
+  }, []);
+  if (count === 0 && !shown) return null;
+  return (
+    <span
+      onClick={() => {
+        setShowViaBazarr(!shown);
+        setShown(showViaBazarr());
+        window.dispatchEvent(new CustomEvent('coverage-prefs-changed'));
+      }}
+      style={{ cursor: 'pointer' }}
+      title={VIA_BAZARR_TIP}
+    >
+      <FilterChip active={shown}>{viaBazarrChipLabel(count, shown)}</FilterChip>
+    </span>
+  );
+}
+
+function FilterBar({ groupBy, setGroupBy, filtered, reasonFilter, setReasonFilter, typeFilter, setTypeFilter, libraryFilter, setLibraryFilter, libraryOpts, monitoredOnly, setMonitoredOnly, search, setSearch, viaBazarr }) {
   return (
     <div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '8px 0' }}>
       {/* Search (#188: was a static placeholder span; now a real input) */}
@@ -605,6 +633,7 @@ function FilterBar({ groupBy, setGroupBy, filtered, reasonFilter, setReasonFilte
           </select>
         )}
         <WantedLangsChip />
+        <ViaBazarrChip count={viaBazarr} />
       </div>
 
       <span style={{ flex: 1 }} />
@@ -912,9 +941,9 @@ function CoverageStatusRow({ data, rows, pendingReview }) {
       <CoverageHeaderTile
         label="open gaps"
         value={total == null ? '—' : total.toLocaleString('en-US')}
-        sub={total === 0
+        sub={viaBazarrSub(total === 0
           ? (analyzing ? `${analyzing} still being analyzed` : 'nothing missing right now')
-          : (analyzing ? `in the table · ${analyzing} more analyzing` : 'rows in the table below')}
+          : (analyzing ? `in the table · ${analyzing} more analyzing` : 'rows in the table below'), viaBazarrCount(data), showViaBazarr())}
         tint={total > 0 ? 'warn' : 'ok'}
         tip="Verified gaps — files subarr has probed and confirmed are missing a sub. Un-probed files wait in the Analyzing bucket until checked."
       />
@@ -2111,7 +2140,7 @@ function CoverageHeader({ allSelected }) {
       <HeaderCell w={COL.audio}
         tip="Audio track languages in the file. From ffprobe stream tags, stream titles, or user verification. 'und' = no language metadata at all (encoder didn't tag the stream).">audio</HeaderCell>
       <HeaderCell w={COL.reason}
-        tip="Why this row is in coverage: bazarr-wanted (Bazarr's gap list), no-track (no audio/sub data), sidecar-no-lang (a .srt with no language in its filename), embedded-only (only embedded sub), low-score (low priority), unmonitored.">reason</HeaderCell>
+        tip="Why this row is in coverage: bazarr-wanted (Bazarr's gap list), no-track (no audio/sub data), sidecar-no-lang (a .srt with no language in its filename), via-bazarr (Bazarr records the plain .srt as English), embedded-only (only embedded sub), low-score (low priority), unmonitored.">reason</HeaderCell>
       <HeaderCell w={COL.action} />
     </div>
   );
@@ -2217,7 +2246,7 @@ function CoverageRowImpl({ r, onClick, onQueue, queuing, queued }) {
         <AudioLabelChip r={r} onClick={(row) => { window.dispatchEvent(new CustomEvent('open-audio-review', { detail: row })); }} />
       </div>
       <div style={{ width: COL.reason, flex: `0 0 ${COL.reason}px` }}>
-        <ReasonChip r={r.reason} />
+        <ReasonChip r={r.reason} tip={reasonTip(r)} />
       </div>
       <div style={{ width: COL.action, flex: `0 0 ${COL.action}px`, textAlign: 'center', display: 'flex', gap: 4, justifyContent: 'center' }}>
         {r._sonarr_episode_id && (
@@ -3194,6 +3223,7 @@ export function CoveragePage() {
         libraryOpts={libraryOptions(allRows)}
         monitoredOnly={monitoredOnly} setMonitoredOnly={setMonitoredOnly}
         search={search} setSearch={setSearch}
+        viaBazarr={viaBazarrCount(data)}
       />
 
       {/* Analyzing bucket ABOVE the table — these are files subarr hasn't

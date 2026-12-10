@@ -3,8 +3,8 @@ applies. Pure string templates — no I/O, no docker writes (mode B was
 explicitly rejected: subarr never edits the host's Docker config).
 
 The generated artifacts deliberately set ONLY the hardware-dependent vars
-(WHISPER_MODEL / TRANSCRIBE_DEVICE / COMPUTE_TYPE). The tuned kwargs +
-regroup are baked in the r9 image and must not be duplicated here — a
+(WHISPER_MODEL / TRANSCRIBE_DEVICE / COMPUTE_TYPE). The tuned kwargs are
+baked in the image (r9 and later) and must not be duplicated here — a
 duplicated value would pin the user to today's tuning and mask image
 default upgrades.
 """

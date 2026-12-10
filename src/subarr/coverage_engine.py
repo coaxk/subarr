@@ -21,6 +21,7 @@ import asyncio
 import logging
 import os
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -67,6 +68,10 @@ class CoverageItem:
     image_subs_on_disk: list[str] = field(default_factory=list)
     # #671: plain <stem>.srt sidecars (no language token), set only by _add_radarr_blind_movie_rows.
     sidecar_no_lang: list[str] = field(default_factory=list)
+    # #684: Bazarr recorded the plain sidecar as English (same folder, same size).
+    via_bazarr: bool = False
+    # #684: Bazarr's language for a plain sidecar it recorded as NOT English.
+    sidecar_bazarr_lang: dict | None = None
     # Bazarr cross-reference
     bazarr_sonarr_id: int | None = None
     bazarr_radarr_id: int | None = None
@@ -250,6 +255,8 @@ class CoverageItem:
             "image_only_subgen_will_skip": self.image_only_subgen_will_skip,
             "image_subs_on_disk": self.image_subs_on_disk,
             "sidecar_no_lang": self.sidecar_no_lang,
+            "via_bazarr": self.via_bazarr,
+            "sidecar_bazarr_lang": self.sidecar_bazarr_lang,
             "wanted_lang_subgen_cannot_produce": self.wanted_lang_subgen_cannot_produce,
             "default_track_mismatch": self.default_track_mismatch,
             "mismatch_default_track_lang": self.mismatch_default_track_lang,
@@ -2019,6 +2026,20 @@ def _route_wanted(
     return out
 
 
+def _bazarr_client_for_radarr(
+    bazarr_clients: dict[str, Any], bz_to_radarr: dict[str, str], valid_ids: set[str], inst_id: str
+) -> Any | None:
+    """#684: the first configured Bazarr client that fronts THIS Radarr instance,
+    by the rule _route_wanted uses (an unbound or dangling Bazarr goes to instance "")."""
+    for bz_id, client in bazarr_clients.items():
+        target = bz_to_radarr.get(bz_id, "")
+        if target not in valid_ids:
+            target = ""
+        if target == inst_id and client.is_configured():
+            return client
+    return None
+
+
 async def _resolve_sonarr_files(
     client: SonarrClient, series_ids: set, sources: dict
 ) -> tuple[dict[int, dict], dict[int, str]]:
@@ -2501,6 +2522,9 @@ async def build_coverage(
         # monitored-wanted list, so an unmonitored-in-Bazarr movie missing a sub
         # was invisible — this surfaces every Radarr movie with a file missing
         # English coverage, carrying `monitored` for the Coverage chip filter.
+        _bz_for_movies = _bazarr_client_for_radarr(
+            bundle._clients["bazarr"], bz_to_radarr, _radarr_id_set, _radarr_inst
+        )
         if radarr_client.is_configured():
             radarr_blind_rows.extend(
                 await _add_radarr_blind_movie_rows(
@@ -2522,6 +2546,7 @@ async def build_coverage(
                     subgen_output_task=subgen_task,
                     per_file_task=per_file_cfg,
                     per_file_forced=per_file_forced,
+                    bazarr_movies=_bz_for_movies.movies_by_radarr_ids if _bz_for_movies is not None else None,
                 )
             )
         movie_rows.extend(inst_movie_rows)
@@ -2856,6 +2881,7 @@ async def _add_radarr_blind_movie_rows(
     subgen_output_task: str | None = None,
     per_file_task: Any = None,
     per_file_forced: Any = None,
+    bazarr_movies: Callable[[list[int]], Awaitable[list[dict]]] | None = None,
 ) -> list[CoverageItem]:
     """Surface Radarr movies missing English subtitle coverage.
 
@@ -2945,8 +2971,65 @@ async def _add_radarr_blind_movie_rows(
         if rid:
             seen_radarr_ids.add(rid)
         added += 1
-    sources["radarr_movie_coverage"] = {"ok": True, "movies_added": added}
-    log.info("radarr movie-coverage: added %d movie rows missing English coverage", added)
+    via_bazarr_count = 0
+    via_bazarr_error: str | None = None
+    if bazarr_movies is not None:
+        candidates = [
+            it
+            for it in new_rows
+            if it.verification_state == "verified" and it.sidecar_no_lang and type(it.bazarr_radarr_id) is int
+        ]
+        if candidates:
+            try:
+                records = await bazarr_movies(sorted({it.bazarr_radarr_id for it in candidates}))
+            except IntegrationError as e:
+                log.warning(
+                    "radarr movie-coverage: Bazarr movie lookup failed, plain .srt rows left unmarked: %s",
+                    e,
+                )
+                via_bazarr_error = str(e)[:200]
+                records = []
+            by_radarr_id: dict[int, dict] = {}
+            if isinstance(records, list):
+                for rec in records:
+                    if not isinstance(rec, dict):
+                        continue
+                    rid = rec.get("radarrId")
+                    if type(rid) is int and rid not in by_radarr_id:
+                        by_radarr_id[rid] = rec
+
+            def _read_sizes(item: CoverageItem) -> dict[str, int]:
+                out: dict[str, int] = {}
+                for name in item.sidecar_no_lang:
+                    try:
+                        out[name] = (canonical_to_fs(item.canonical_path) / name).stat().st_size
+                    except (OSError, ValueError):
+                        continue
+                return out
+
+            for it in candidates:
+                rec = by_radarr_id.get(it.bazarr_radarr_id)
+                if rec is None:
+                    continue
+                sizes = await asyncio.to_thread(_read_sizes, it)
+                folder_name = it.canonical_path.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+                marked, lang = _bazarr_vouches_plain_srt(rec, it.sidecar_no_lang, folder_name, sizes)
+                it.via_bazarr = marked
+                it.sidecar_bazarr_lang = lang
+                if marked:
+                    via_bazarr_count += 1
+    sources["radarr_movie_coverage"] = {
+        "ok": True,
+        "movies_added": added,
+        "via_bazarr": via_bazarr_count,
+    }
+    if via_bazarr_error is not None:
+        sources["radarr_movie_coverage"]["via_bazarr_error"] = via_bazarr_error
+    log.info(
+        "radarr movie-coverage: added %d movie rows missing English coverage (%d marked via Bazarr)",
+        added,
+        via_bazarr_count,
+    )
     return new_rows
 
 
@@ -3010,3 +3093,58 @@ def _is_plain_sidecar_for(srt_path: str, file_stem: str) -> bool:
     if not low.endswith(".srt"):
         return False
     return name[: -len(".srt")] == file_stem
+
+
+def _bazarr_vouches_plain_srt(
+    record: Any, plain_names: list[str], folder_name: str, sizes: dict[str, int]
+) -> tuple[bool, dict | None]:
+    """#684: True when a Bazarr movie record vouches for one of the plain .srt files."""
+    if not isinstance(record, dict):
+        return False, None
+    subtitles = record.get("subtitles")
+    if not isinstance(subtitles, list):
+        return False, None
+    names = set(plain_names)
+    matched: list[tuple[dict, str]] = []
+    for entry in subtitles:
+        if not isinstance(entry, dict):
+            continue
+        path = entry.get("path")
+        if not isinstance(path, str) or not path or not folder_name:
+            continue
+        segments = [s for s in path.replace("\\", "/").split("/") if s]
+        if len(segments) < 2:
+            continue
+        name = segments[-1]
+        if name not in names or segments[-2] != folder_name:
+            continue
+        matched.append((entry, name))
+    missing = record.get("missing_subtitles")
+    missing_ok = isinstance(missing, list) and not any(
+        isinstance(e, dict) and isinstance(e.get("code2"), str) and e["code2"].strip().lower() == "en"
+        for e in missing
+    )
+    if missing_ok:
+        for entry, name in matched:
+            code2 = entry.get("code2")
+            if not (isinstance(code2, str) and code2.lower().strip() == "en"):
+                continue
+            forced = entry.get("forced")
+            if not (forced is False or forced is None or forced == "False" or forced == "false"):
+                continue
+            file_size = entry.get("file_size")
+            if type(file_size) is not int or name not in sizes or sizes[name] != file_size:
+                continue
+            return True, None
+    for entry, _name in matched:
+        code2 = entry.get("code2")
+        if not isinstance(code2, str):
+            continue
+        value = code2.strip().lower()
+        if value not in ("", "en"):
+            label = entry.get("name")
+            return False, {
+                "code2": value,
+                "name": label if isinstance(label, str) and label else value,
+            }
+    return False, None

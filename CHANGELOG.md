@@ -7,6 +7,12 @@ breaking config changes.
 
 ## [Unreleased]
 
+### Changed
+- **A movie whose plain `Movie.srt` Bazarr records as English is no longer listed as a gap (#684).** subarr takes a sidecar's language from its filename, so a `.srt` with no language code read `srt no-lang` even when Bazarr had already read the file and indexed it as English. For movies subarr has probed, it now asks Bazarr about those files. When Bazarr lists that exact file (same folder, same byte size) as non-forced English and is not asking for English, the row is marked `via Bazarr`, hidden by default, and never queued automatically. A `via Bazarr` chip in the Coverage filter bar shows or hides those rows, and the open-gaps tile says how many there are. A plain `.srt` Bazarr records in another language stays a gap, and its tooltip names that language. `GET /api/coverage` gains `hide_via_bazarr` (default true) and `totals.via_bazarr`.
+
+### Fixed
+- **subarr no longer assumes the connected subgen runs stable-ts (#695).** subarr-subgen images from `2026.12.4` run faster-whisper alone. subarr reads which engine subgen has from its `/status` version string, the Tuning Lab lists the Stable-TS controls only when subgen has them or subarr cannot tell, and the compose templates no longer set `CUSTOM_REGROUP`.
+
 ## [2.7.31] - 2026-12-07
 
 **The image picks up Debian security updates for OpenSSL, ffmpeg and shadow.**

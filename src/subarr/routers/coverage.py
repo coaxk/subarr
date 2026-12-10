@@ -192,6 +192,10 @@ async def get_coverage(
             "Counts show up in `totals.pending_download` either way."
         ),
     ),
+    hide_via_bazarr: bool = Query(
+        True,
+        description="Hide movie rows whose plain .srt Bazarr records as English (same folder, same size). Default True. Set False to list them with the via Bazarr chip. `totals.via_bazarr` counts them either way.",
+    ),
     only_wanted_langs: str = Query(
         "",
         description=(
@@ -248,6 +252,7 @@ async def get_coverage(
                 hide_stale_disk=hide_stale_disk,
                 hide_english_audio=hide_english_audio,
                 hide_pending_download=hide_pending_download,
+                hide_via_bazarr=hide_via_bazarr,
                 only_wanted_langs=only_wanted_langs,
                 settle_minutes=settle_minutes,
                 subgen_request_ignore_forced=req_ignore_forced,
@@ -279,6 +284,7 @@ async def get_coverage(
             hide_stale_disk=hide_stale_disk,
             hide_english_audio=hide_english_audio,
             hide_pending_download=hide_pending_download,
+            hide_via_bazarr=hide_via_bazarr,
             settle_minutes=settle_minutes,
             subgen_request_ignore_forced=req_ignore_forced,
             subgen_bypass_skip=req_bypass_skip,
@@ -300,6 +306,7 @@ async def get_coverage(
         hide_stale_disk=hide_stale_disk,
         hide_english_audio=hide_english_audio,
         hide_pending_download=hide_pending_download,
+        hide_via_bazarr=hide_via_bazarr,
         subgen_request_ignore_forced=req_ignore_forced,
         subgen_bypass_skip=req_bypass_skip,
     )
@@ -313,6 +320,7 @@ def _apply_filters_and_pack(
     hide_stale_disk: bool,
     hide_english_audio: bool,
     hide_pending_download: bool,
+    hide_via_bazarr: bool = True,
     only_wanted_langs: str = "",
     settle_minutes: int = 0,
     subgen_request_ignore_forced: bool = False,
@@ -321,13 +329,23 @@ def _apply_filters_and_pack(
     """Shared post-processing: applies the hide_* filters over the items
     list and returns the response body. Mutates `body` (caller passes a
     fresh dict copy)."""
+    body["totals"] = dict(body.get("totals") or {})
+    via_total = sum(1 for it in body["items"] if it.get("via_bazarr") is True)
     wanted_lang_set: set[str] = set()
     if only_wanted_langs:
         wanted_lang_set = {t.strip().lower() for t in only_wanted_langs.split(",") if t.strip()}
-    if hide_embedded_en or hide_stale_disk or hide_english_audio or hide_pending_download or wanted_lang_set:
+    if (
+        hide_embedded_en
+        or hide_stale_disk
+        or hide_english_audio
+        or hide_pending_download
+        or hide_via_bazarr
+        or wanted_lang_set
+    ):
         items = body["items"]
         kept = []
         emb_dropped = stale_dropped = eng_audio_dropped = pending_dropped = wanted_lang_dropped = 0
+        via_dropped = 0
         for it in items:
             # Probe-gate: unverified rows are STICKY — no hide/lang filter
             # may drop them. They stay visible (bucketed by the frontend)
@@ -335,6 +353,9 @@ def _apply_filters_and_pack(
             # silently disappear. Once verified, the normal filters apply.
             if it.get("verification_state", "verified") != "verified":
                 kept.append(it)
+                continue
+            if hide_via_bazarr and it.get("via_bazarr") is True:
+                via_dropped += 1
                 continue
             if hide_pending_download and it.get("pending_download"):
                 pending_dropped += 1
@@ -376,6 +397,7 @@ def _apply_filters_and_pack(
         body["totals"]["suppressed_by_stale_disk"] = stale_dropped
         body["totals"]["suppressed_by_english_audio"] = eng_audio_dropped
         body["totals"]["suppressed_by_pending_download"] = pending_dropped
+        body["totals"]["suppressed_by_via_bazarr"] = via_dropped
         body["totals"]["suppressed_by_wanted_langs"] = wanted_lang_dropped
         body["totals"]["episodes"] = sum(1 for i in kept if i["media_type"] == "episode")
         body["totals"]["movies"] = sum(1 for i in kept if i["media_type"] == "movie")
@@ -384,6 +406,7 @@ def _apply_filters_and_pack(
     # sticky "Analyzing" / "Couldn't analyze" sections.
     vstates = [it.get("verification_state", "verified") for it in body.get("items", [])]
     body.setdefault("totals", {})
+    body["totals"]["via_bazarr"] = via_total
     body["totals"]["verification"] = {
         "verified": sum(1 for v in vstates if v == "verified"),
         "unprobed": sum(1 for v in vstates if v == "unprobed"),
