@@ -190,6 +190,10 @@ def _is_in_flight(item: CoverageItem, in_flight_paths: set[str]) -> bool:
 
 
 def _filter_reason(item: CoverageItem, rules: AutoQueueRules) -> str | None:
+    # #684: Bazarr records the plain .srt beside this movie as English. Not a
+    # rule toggle: nothing automatic may queue it. A manual transcribe still can.
+    if getattr(item, "via_bazarr", False):
+        return "Bazarr records the plain .srt beside it as English"
     if rules.skip_stale_disk and item.has_sub_on_disk:
         return "stale: .srt already on disk"
     if rules.skip_embedded_en and item.embedded_en in {"EN", "EN(SDH)"}:

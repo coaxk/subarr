@@ -13,6 +13,7 @@
 import { SectionCard, StatusDot, Glyph, ICONS, LangTag } from './atoms.jsx';
 import { fetchBrowse, libraryPickerOptions, rootPathForLibrary } from './library.jsx';  // #145: reuse Library's cached, rollup-skipping browse
 import { AudioReviewModal } from './coverage.jsx';  // reuse the audio player + lang picker for "set language"
+import { settingGroupsFor, engineNote, stableTsFromHealth } from './arena-settings-util.mjs';
 
 const { useState, useEffect, useRef, useCallback } = React;
 
@@ -47,10 +48,11 @@ const CURATED = [
 const DEFAULT_SELECTED = ['default', 'clean-film', 'noisy-robust', 'high-accuracy', 'fast-draft', 'raw-unfiltered'];
 
 // This is deliberately documentation data, not a second allow-list. Custom
-// recipes accept the receiver's complete stable-ts/faster-whisper kwargs
-// surface. Values below distinguish shipped image overrides from upstream
+// recipes accept the receiver's complete kwargs surface: faster-whisper on
+// every image, Stable-TS only on images before 2026.12.4 (the group marked
+// stableTsOnly). Values below distinguish shipped image overrides from upstream
 // defaults and practical experiments; they are not validation ranges.
-const SETTING_GROUPS = [
+export const SETTING_GROUPS = [
   { label: 'Search & decoding', rows: [
     ['beam_size', 'Default 5 · practical 1–8', 'Wider beam search considers more candidate transcriptions. Higher is slower and may help; gains diminish. 1 is a fast greedy-ish starting point.', 'Safe to tune'],
     ['best_of', 'Upstream 5 · positive integer', 'Samples multiple candidates mainly when temperature is non-zero. It is not a replacement for beam_size; at temperature 0 it usually matters little.', 'Situational'],
@@ -78,7 +80,7 @@ const SETTING_GROUPS = [
   { label: 'Speech detection, timestamps & language', rows: [
     ['vad_filter', 'Boolean · shipped true', 'Faster-Whisper Silero preprocessing removes detected non-speech before decoding. It is not Stable-TS vad masking. Higher impact: it can reduce hallucinations but clip soft speech.', 'Safe to tune'],
     ['vad_parameters', 'Nested object · see below', 'Faster-Whisper Silero settings. The shipped image uses threshold .35 (r10 and later; .5 before), min speech 250 ms, min silence 500 ms, and speech pad 600 ms.', 'Advanced'],
-    ['without_timestamps', 'Upstream default false · Boolean', 'Disables timestamp tokens. Usually unsafe here: Stable-TS quality/timing features and word-level output depend on timestamps.', 'Usually leave alone'],
+    ['without_timestamps', 'Upstream default false · Boolean', 'Disables timestamp tokens. Usually unsafe here: subtitle timing and word-level output depend on timestamps.', 'Usually leave alone'],
     ['max_initial_timestamp', 'Upstream default 1.0 s', 'Caps the first timestamp. Advanced segmentation control; normally leave alone.', 'Advanced'],
     ['word_timestamps', 'Upstream default false · Boolean', 'Requests word timestamps rather than only segment timestamps. Required by hallucination_silence_threshold and punctuation attachment controls.', 'Situational'],
     ['prepend_punctuations / append_punctuations', 'Character strings', 'Controls which punctuation attaches to the neighbouring word timestamp. Only meaningful with word_timestamps.', 'Advanced'],
@@ -88,8 +90,8 @@ const SETTING_GROUPS = [
     ['multilingual', 'Upstream default false · Boolean', 'Controls whether Faster-Whisper performs language detection on each segment. It is not a generic mixed-language switch; prefer an explicit known source language in the Lab when you know it.', 'Advanced'],
     ['language_detection_threshold / language_detection_segments', 'Upstream defaults 0.5 / 1', 'Auto-language detection controls. The Lab language selector is separate; selecting a known language is usually more reliable than asking for detection.', 'Advanced'],
   ]},
-  { label: 'Advanced Stable-TS engine controls', rows: [
-    ['regroup', 'Stable-TS regroup DSL/bool', 'Current shipped subgen still uses Stable-TS. Regroup changes segmentation and is not the same as Whisper decoding; normally tune only with a concrete subtitle-shape goal.', 'Advanced'],
+  { label: 'Advanced Stable-TS engine controls (subgen images before 2026.12.4)', stableTsOnly: true, rows: [
+    ['regroup', 'Stable-TS regroup DSL/bool', 'Regroup changes segmentation and is not the same as Whisper decoding; normally tune only with a concrete subtitle-shape goal.', 'Advanced'],
     ['suppress_silence / suppress_word_ts / use_word_position', 'Stable-TS booleans', 'Stable-TS timestamp/silence adjustments. Current image defaults are true, true, true. These generally require word timestamps.', 'Advanced'],
     ['q_levels / k_size', 'Stable-TS smoothing controls', 'Silence-mask smoothing. Current research recommends k_size 5 or 3; shipped defaults are q_levels 20 and k_size 5.', 'Advanced'],
     ['vad / vad_threshold', 'Stable-TS VAD mask · threshold about .35', 'Different from Faster-Whisper vad_filter: this makes a silence mask for timestamp adjustment, not preprocessing. The shipped image baseline has vad false.', 'Advanced'],
@@ -421,7 +423,7 @@ function WhatThisIs() {
 }
 
 // ── cheat-sheet ──────────────────────────────────────────────────────────────
-function KnobReference() {
+function KnobReference({ stableTs }) {
   return (
     <Collapsible label="What the settings mean" id="settings" defaultOpen>
       <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
@@ -432,7 +434,7 @@ function KnobReference() {
           base when the connected subgen advertises that capability: global and per-language compose
           overrides are skipped, and the recipe wins at the request layer.
         </div>
-        {SETTING_GROUPS.map(group => (
+        {settingGroupsFor(SETTING_GROUPS, stableTs).map(group => (
           <div key={group.label}>
             <div style={{ fontSize: 'var(--text-xs)', textTransform: 'uppercase', letterSpacing: '0.08em', color: 'var(--fg-3)', marginBottom: 8 }}>{group.label}</div>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
@@ -458,7 +460,7 @@ function KnobReference() {
           <b style={{ color: 'var(--fg-1)' }}>Tuning Lab controls are separate.</b> The spoken-language selector chooses a known source language or auto-detection; choose a known language when you can. CPS max/critical (20/25 by default) are judge readability thresholds: changing them changes scoring, not what Whisper hears. Recipes are collections of kwargs. The curated set is intentionally unchanged: <code>default</code> {'{}'}, <code>clean-film</code> (no VAD, previous context, beam/best-of 5), <code>noisy-robust</code> (VAD, context off, stricter compression/no-speech guards), <code>high-accuracy</code> (beam/best-of 8, patience 2), <code>fast-draft</code> (beam/best-of 1), and <code>raw-unfiltered</code> (diagnostic canary, not a recommendation).
         </div>
         <div style={{ fontSize: 'var(--text-xs)', color: 'var(--fg-3)', lineHeight: 1.5 }}>
-          The shipped image baseline currently includes no_speech_threshold 0.6, VAD threshold 0.5 / min speech 250 ms / min silence 500 ms / pad 600 ms, condition_on_previous_text false, beam 5, patience 1, length penalty 1, repetition penalty 1.05, no-repeat n-gram 3, compression 2.4, log probability -0.8, and the temperature ladder 0–1. Japanese overrides length_penalty to 1.3. Faster-Whisper VAD and Stable-TS vad are different systems. Stable-TS remains the current shipped path; its separate denoising/timestamp controls are advanced and version-sensitive.
+          The shipped image baseline currently includes no_speech_threshold 0.6, VAD threshold 0.35 / min speech 250 ms / min silence 500 ms / pad 600 ms, condition_on_previous_text false, beam 5, patience 1, length penalty 1, repetition penalty 1.05, no-repeat n-gram 3, compression 2.4, log probability -0.8, and the temperature ladder 0–1. Japanese overrides length_penalty to 1.3. {engineNote(stableTs)}
         </div>
       </div>
     </Collapsible>
@@ -1339,6 +1341,7 @@ export function ArenaPage() {
   const [detail, setDetail] = useState({});
   const [expandedId, setExpandedId] = useState(null);
   const [gate, setGate] = useState(null);
+  const [stableTs, setStableTs] = useState(null);
   const [notice, setNotice] = useState(null);
   const [loaded, setLoaded] = useState(false);
   const [byLang, setByLang] = useState([]);   // [#26] per-language herd view
@@ -1349,6 +1352,7 @@ export function ArenaPage() {
     let alive = true;
     fetch('/api/integrations/health').then((r) => r.json()).then((d) => {
       if (!alive) return;
+      setStableTs(stableTsFromHealth(d));
       const ok = !!d?.subgen?.asr_arena;
       setGate(ok ? { ok: true } : { ok: false, reason: 'This subgen build can’t run the tuning lab yet (it needs subarr-subgen v4.10 or newer).', remedy: 'Upgrade your subgen image to ghcr.io/coaxk/subarr-subgen:latest.' });
     }).catch(() => {});
@@ -1439,7 +1443,7 @@ export function ArenaPage() {
         </div>
       </div>
       <WhatThisIs />
-      <KnobReference />
+      <KnobReference stableTs={stableTs} />
       <SweepForm onRun={onRun} gate={gate} activeCount={runs.filter((r) => r.status === 'running' || r.status === 'pending' || r.status === 'queued' || r.status === 'waiting_for_capacity').length} />
       {notice && <div style={gateNoticeStyle}>{notice}</div>}
       <ByLanguagePanel data={byLang} />
