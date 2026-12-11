@@ -304,6 +304,15 @@ class PendingQueueStore:
             rows = self._conn.execute("SELECT status, COUNT(*) FROM pending_queue GROUP BY status").fetchall()
         return {r[0]: r[1] for r in rows}
 
+    def has_active(self) -> bool:
+        """True when at least one row is pending or submitted."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM pending_queue WHERE status IN (?, ?) LIMIT 1",
+                ACTIVE_STATUSES,
+            ).fetchone()
+        return row is not None
+
     # ── status transitions ──────────────────────────────────────────
 
     def set_status(
