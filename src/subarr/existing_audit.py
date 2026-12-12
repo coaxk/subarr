@@ -17,6 +17,7 @@ answer is regenerate-from-audio — and we never touch Bazarr's provider logic.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
@@ -34,6 +35,8 @@ EXISTING_AUDIT_SOURCE = "existing_audit"
 # subarr-subgen writes its sidecars with this infix (e.g. Show.subgen.en.srt).
 # A pre-existing external sub never carries it — a cheap first-pass skip.
 _SUBGEN_MARKER = ".subgen."
+
+PREVIEW_INPUT_CAP = 4096
 
 
 def is_subarr_generated(srt_path: str, generated_paths: set[str]) -> bool:
@@ -79,7 +82,7 @@ def cue_preview(text: str, *, limit: int = 160) -> str | None:
     from .subtitle_sanitize import sanitize_cue_text
 
     for cue in parse_srt(text):
-        clean = sanitize_cue_text(cue.text)
+        clean = sanitize_cue_text(cue.text[:PREVIEW_INPUT_CAP])
         if clean:
             return clean[: limit - 1] + "…" if len(clean) > limit else clean
     return None
@@ -141,15 +144,21 @@ async def run_existing_audit(
             if is_subarr_generated(srt_path, generated_paths):
                 summary.skipped += 1
                 continue
-            text = read_text(srt_path)
+            text = await asyncio.to_thread(read_text, srt_path)
             duration = await probe_duration(srt_path)
-            evaluation = evaluate(text, duration)
+
+            def _score(text=text, duration=duration):
+                evaluation = evaluate(text, duration)
+                preview = make_preview(text) if make_preview is not None else None
+                return evaluation, preview
+
+            evaluation, preview = await asyncio.to_thread(_score)
             record(
                 canonical_path=srt_path,
                 completed_at=now,
                 evaluation=evaluation,
                 source=EXISTING_AUDIT_SOURCE,
-                preview=make_preview(text) if make_preview is not None else None,
+                preview=preview,
             )
             summary.scanned += 1
             if evaluation.flagged:
