@@ -10,6 +10,7 @@
 // state). Out of scope for v1.0 ship.
 
 import { AsyncState, StatusDot, LibraryChip } from './atoms.jsx';
+import { modelLoadStatus, modelLoadWaitText } from './subgen-model-load.mjs';
 
 const { useState, useEffect, useCallback } = React;
 
@@ -89,7 +90,35 @@ function ProgressBar({ pct, width = 220 }) {
   );
 }
 
-function QueueRow({ item, kind, canCancel, onCancel, busy }) {
+function ModelLoadBanner({ status }) {
+  if (!status) return null;
+  const isError = status.tone === 'error';
+  return (
+    <div data-testid="model-load-banner" data-state={status.state}
+      role={isError ? 'alert' : 'status'}
+      style={{
+        padding: '12px 14px',
+        background: isError ? 'rgba(239,68,68,0.06)' : 'rgba(139,92,246,0.06)',
+        border: `1px solid ${isError ? 'rgba(239,68,68,0.4)' : 'rgba(139,92,246,0.4)'}`,
+        borderRadius: 'var(--radius-lg)',
+        fontSize: 'var(--text-xs)', color: 'var(--fg-1)',
+      }}>
+      <div style={{
+        color: isError ? 'var(--error-500)' : 'var(--violet-400)',
+        fontWeight: 600, fontSize: 'var(--text-sm)',
+      }}>{status.title}</div>
+      <div style={{ marginTop: 4 }}>{status.body}</div>
+      {isError && (
+        <div style={{ marginTop: 6, color: 'var(--fg-3)' }}>
+          Check the subgen container logs, or pick another model under{' '}
+          <a href="/settings#subgen" style={{ color: 'var(--violet-400)' }}>Settings → subgen</a>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function QueueRow({ item, kind, canCancel, onCancel, busy, waitText }) {
   // Subgen's processing entries (via subarr-next proxy) look like:
   // { path, type, progress: { pct, cur_s, tot_s, elapsed, eta, speed_s_per_s } }
   // Queued entries are bare { path, type, position? } — no progress block.
@@ -103,6 +132,7 @@ function QueueRow({ item, kind, canCancel, onCancel, busy }) {
   const cur = prog.cur_s != null && prog.tot_s != null
     ? `${fmtClock(prog.cur_s)} / ${fmtClock(prog.tot_s)}`
     : null;
+  const hasWait = typeof waitText === 'string' && waitText.length > 0;
 
   return (
     <div data-testid="queue-row" data-queue-kind={kind} style={{
@@ -117,7 +147,7 @@ function QueueRow({ item, kind, canCancel, onCancel, busy }) {
     }}>
       {/* Row 1: status + path + stage */}
       <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-        <span title={kind === 'processing' ? 'Subgen is currently transcribing this file' : 'Queued — waiting for subgen to start'}>
+        <span title={hasWait ? waitText : (kind === 'processing' ? 'Subgen is currently transcribing this file' : 'Queued — waiting for subgen to start')}>
           <StatusDot kind={kind === 'processing' ? 'violet' : 'info'} pulse={kind === 'processing'} />
         </span>
         <span className="mono" title={path} style={{
@@ -156,6 +186,13 @@ function QueueRow({ item, kind, canCancel, onCancel, busy }) {
             }}>cancel: needs v4.4+</span>
         )}
       </div>
+
+      {hasWait && (
+        <div data-testid="queue-row-wait" style={{
+          fontSize: 'var(--text-xs)',
+          color: 'var(--fg-2)',
+        }}>{waitText}</div>
+      )}
 
       {/* Row 2 (processing only): progress bar + numbers */}
       {kind === 'processing' && (
@@ -798,6 +835,8 @@ export function QueuePage() {
   const queued = data?.queued || [];
   const idle = data?.idle === true;
   const subgenVersion = data?.version;
+  const modelLoad = modelLoadStatus(data);
+  const modelWait = modelLoadWaitText(modelLoad);
   // v1.1.1: Featured Queue history. Split into Issues (skipped/error),
   // Lost on restart (orphaned — #229), and Recently done (ok/running)
   // so the eye-catching problem rows are top.
@@ -973,6 +1012,8 @@ export function QueuePage() {
         </div>
       </div>
 
+      <ModelLoadBanner status={modelLoad} />
+
       {/* Arena sweep GPU slot indicator — shown when Tuning Lab is running */}
       <ArenaSlotIndicator arenaActive={data?.arena_active || 0} />
 
@@ -1005,7 +1046,8 @@ export function QueuePage() {
             emptyMessage="Nothing transcribing right now."
             errorPrefix="Couldn't load queue">
             {processing.map((item, i) => (
-              <QueueRow key={`p-${i}`} item={item} kind="processing" />
+              <QueueRow key={`p-${i}`} item={item} kind="processing"
+                waitText={modelWait} />
             ))}
           </AsyncState>
         </div>
@@ -1034,6 +1076,7 @@ export function QueuePage() {
               <QueueRow key={`q-${i}`} item={item} kind="queued"
                 canCancel={canCancel}
                 onCancel={cancelQueued}
+                waitText={modelWait}
                 busy={busyAction === `cancel:${p}`} />
             );
           })}
