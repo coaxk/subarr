@@ -7,6 +7,9 @@ breaking config changes.
 
 ## [Unreleased]
 
+### Fixed
+- **A file with no audio track is no longer reported as removed (#690).** subgen answers `POST /batch` with a 404 both for a missing file and for a file it found but could not transcribe because it has no audio. subarr now reads the reply: when subgen found the file (`files_found` 1 or more) and walked none of it, the Queue page shows **no audio** with the reason, and the pending job is resolved at once. A 404 without `files_found`, from an older subgen, keeps the old label. Any other unexpected status now shows the reason subgen sends under `error` (for example `subgen answered 400: audio_language_override names no language`) instead of a bare status code.
+
 ## [2.7.32] - 2026-12-12
 
 **A crafted subtitle can no longer stall subarr while the existing-subtitle audit runs (GHSA-ph8w-3jp4-fv54).**

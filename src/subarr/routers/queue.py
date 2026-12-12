@@ -33,7 +33,7 @@ from ..audio_lang_store import resolve_audio_language_override
 from ..config import settings
 from ..log_safe import scrub
 from ..paths import PathOutsideRootError, canonical_to_fs, library_label
-from ..scan_runner import valid_skip_reasons
+from ..scan_runner import batch_reply_is_no_audio, valid_skip_reasons
 from ..scan_store import (
     PATH_STATUS_EMPTY,
     PATH_STATUS_ERROR,
@@ -342,6 +342,13 @@ def _path_outcome_chip(
             "detail": f"subgen queued {queued}" if queued else "subgen accepted",
         }
     if status == PATH_STATUS_SKIPPED:
+        if batch_reply_is_no_audio(body):
+            return {
+                "category": "skipped",
+                "label": "no audio",
+                "detail": "subgen found the file but it has no audio track, so there is nothing to transcribe.",
+                "skip_reason": "no_audio",
+            }
         structured = _explain_skip_reasons(body)
         if structured is not None:
             valid = valid_skip_reasons(body)

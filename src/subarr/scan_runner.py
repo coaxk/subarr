@@ -52,6 +52,22 @@ def valid_skip_reasons(body) -> dict[str, int]:
     }
 
 
+def batch_reply_is_no_audio(body) -> bool:
+    """True when a subgen /batch reply found the file but walked none of it (a single file with no audio track, #690)."""
+    if not isinstance(body, dict):
+        return False
+    files_found = body.get("files_found")
+    walked = body.get("walked", 0)
+    return (
+        isinstance(files_found, int)
+        and not isinstance(files_found, bool)
+        and files_found >= 1
+        and isinstance(walked, int)
+        and not isinstance(walked, bool)
+        and walked == 0
+    )
+
+
 def classify_batch_outcome(status_code: int, body) -> "tuple[str, str]":
     """Map a subgen POST /batch (status_code, body) to (path_status, error).
 
@@ -60,6 +76,8 @@ def classify_batch_outcome(status_code: int, body) -> "tuple[str, str]":
     (500) as "file removed / no longer on disk". EMPTY now requires a genuine
     200-walked-nothing (or a 404 for the path); 401/403 surface as an auth error
     that tells the user subgen rejected the write; any other non-200 is an error.
+    A 404 that found the file but walked none of it is a file with no
+    audio (#690), and any other status shows subgen's `error` text when it sends one.
     """
     walked = body.get("walked", 0) if isinstance(body, dict) else 0
     queued = body.get("queued", 0) if isinstance(body, dict) else 0
@@ -112,8 +130,13 @@ def classify_batch_outcome(status_code: int, body) -> "tuple[str, str]":
             f"subgen rejected POST /batch ({status_code}) — check subgen auth / API key, "
             "or a reverse proxy in front of subgen blocking write requests",
         )
+    if status_code == 404 and batch_reply_is_no_audio(body):
+        return PATH_STATUS_SKIPPED, "no audio: subgen found the file but it has no audio track"
     if status_code == 404 or (status_code == 200 and walked == 0):
         return PATH_STATUS_EMPTY, ""  # subgen walked and found nothing = file gone
+    reason = body.get("error") if isinstance(body, dict) else None
+    if isinstance(reason, str) and reason.strip():
+        return PATH_STATUS_ERROR, f"subgen answered {status_code}: {reason.strip()[:300]}"
     return PATH_STATUS_ERROR, f"unexpected subgen response: {status_code}"
 
 
