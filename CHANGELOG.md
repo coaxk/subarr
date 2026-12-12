@@ -9,6 +9,7 @@ breaking config changes.
 
 ### Added
 - **The Queue page says when subgen is loading, downloading or failed to load its model (#692).** subgen 2026.12.4 answers at once while its model loads, and a job sent then waits, minutes on a first-run download, with no reason shown. subarr now reads `model_load` from subgen's `/queue`: a banner says the model is loading or downloading, each waiting row says what it waits for, and a failed load shows subgen's error as a subgen problem with a link to Settings. An older subgen without the key looks as before.
+- The guided subgen setup offers the Whisper models the connected subgen says it can switch to (needs subarr-subgen with patch 0072: `turbo`, `distil-large-v3.5` and the other faster-whisper names), and keeps the built-in five for older subgens (#691).
 
 ### Fixed
 - **A file with no audio track is no longer reported as removed (#690).** subgen answers `POST /batch` with a 404 both for a missing file and for a file it found but could not transcribe because it has no audio. subarr now reads the reply: when subgen found the file (`files_found` 1 or more) and walked none of it, the Queue page shows **no audio** with the reason, and the pending job is resolved at once. A 404 without `files_found`, from an older subgen, keeps the old label. Any other unexpected status now shows the reason subgen sends under `error` (for example `subgen answered 400: audio_language_override names no language`) instead of a bare status code.

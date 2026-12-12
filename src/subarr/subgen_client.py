@@ -347,6 +347,9 @@ class SubgenCapabilities:
     # relies on that distinction to decide whether forwarding a verified
     # English value would skip the file rather than transcribe it.
     skip_audio_languages: tuple[str, ...] | None = None
+    # [#691] The Whisper model names subgen's POST /config accepts, in subgen's order. None
+    # means the build does not publish the list; () means it cannot switch models at all.
+    runtime_models: tuple[str, ...] | None = None
     # v4.15 capability (#317 Slice B): subgen honours a per-REQUEST
     # ignore_forced flag on POST /batch (overrides the global
     # IGNORE_FORCED_SUBTITLES for one job). subarr gates its "transcribe a full
@@ -393,6 +396,7 @@ class SubgenCapabilities:
             "stable_ts": self.stable_ts,
             "concurrent_transcriptions": self.concurrent_transcriptions,
             "skip_audio_languages": self.skip_audio_languages,
+            "runtime_models": self.runtime_models,
             "request_ignore_forced": self.request_ignore_forced,
             "probe_failure": self.probe_failure,
         }
@@ -598,6 +602,7 @@ class SubgenClient:
         runtime_config = False
         concurrent_transcriptions: int | None = None
         skip_audio_languages: tuple[str, ...] | None = None
+        runtime_models: tuple[str, ...] | None = None
         request_ignore_forced = False
         patch_rev: str | None = None
         release_tag: str | None = None
@@ -664,6 +669,19 @@ class SubgenClient:
                                 skip_audio_languages = tuple(
                                     str(c).strip().lower() for c in _sal if isinstance(c, str) and c.strip()
                                 )
+                            _rm = caps_block.get("runtime_models")
+                            if isinstance(_rm, list):
+                                _names: list[str] = []
+                                for _n in _rm:
+                                    if not isinstance(_n, str):
+                                        continue
+                                    _name = _n.strip()
+                                    if not _name or "/" in _name or any(ch.isspace() for ch in _name):
+                                        continue
+                                    if _name in _names:
+                                        continue
+                                    _names.append(_name)
+                                runtime_models = tuple(_names)
                 except ValueError:
                     pass
         except httpx.HTTPError:
@@ -679,6 +697,7 @@ class SubgenClient:
             version=version,
             has_queue=has_queue,
             skip_audio_languages=skip_audio_languages,
+            runtime_models=runtime_models,
             has_batch=has_batch,
             is_subarr_subgen=is_subarr_subgen,
             audio_language_override=audio_language_override,
@@ -720,6 +739,7 @@ class SubgenClient:
             caps.has_batch,
             caps.is_subarr_subgen,
             caps.audio_language_override,
+            caps.runtime_models,
             # No `reachable` here: every unreachable path returns earlier, with
             # its own sentinel fingerprint, so it could only ever read True.
         )

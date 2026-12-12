@@ -69,6 +69,18 @@ def _subgen_caps(app):
     return getattr(app.state, "subgen_caps", None)
 
 
+def _runtime_models(app) -> list[str] | None:
+    """The model names the connected subgen accepts for a live switch (#691), or None
+    when it does not say."""
+    caps = _subgen_caps(app)
+    if caps is None or not getattr(caps, "reachable", False):
+        return None
+    models = getattr(caps, "runtime_models", None)
+    if isinstance(models, (tuple, list)):
+        return list(models)
+    return None
+
+
 async def _post_config(app, **kw):
     return await app.state.subgen.post_config(**kw)
 
@@ -89,6 +101,7 @@ async def detect(request: Request) -> dict[str, Any]:
             "gpu": gpu.__dict__,
             "host_gpu_capable": True,
             "recommended_model": recommend_model(vram_total_mb=gpu.vram_total_mb),
+            "runtime_models": _runtime_models(request.app),
             "subgen_current": current,
             "passthrough_snippet": None,
             "smi_command": _SMI_PASTE_COMMAND,
@@ -99,6 +112,7 @@ async def detect(request: Request) -> dict[str, Any]:
         "gpu": None,
         "host_gpu_capable": capable,
         "recommended_model": None,
+        "runtime_models": _runtime_models(request.app),
         "subgen_current": current,
         # the manual-fallback path teaches the upgrade (spec §2.2 footer)
         "passthrough_snippet": detection_passthrough_snippet(),
