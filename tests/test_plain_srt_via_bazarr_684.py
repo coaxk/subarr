@@ -59,7 +59,7 @@ def _seed(media_root, title, *names):
     d.mkdir(parents=True, exist_ok=True)
     (d / f"{title}.mkv").write_bytes(b"")
     for name in names:
-        (d / name).write_text(_SRT_TEXT)
+        (d / name).write_bytes(_SRT_TEXT.encode("utf-8"))
 
 
 def _verified_idx(title, *, embedded_en=False):
