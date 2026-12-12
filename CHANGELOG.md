@@ -7,6 +7,13 @@ breaking config changes.
 
 ## [Unreleased]
 
+## [2.7.32] - 2026-12-12
+
+**A crafted subtitle can no longer stall subarr while the existing-subtitle audit runs (GHSA-ph8w-3jp4-fv54).**
+
+### Security
+- **Cue sanitising took time that grew with the square of the cue length, and the existing-subtitle audit ran it on the event loop (GHSA-ph8w-3jp4-fv54, CWE-1333).** A subtitle file whose cue repeated an opening `<script>` or `<style>`, a bare `<` or a bare `{` with no closer made each of three patterns rescan to the end of the cue from every delimiter; a 128 KB cue took 9 to 11 seconds, and while the audit sanitised it the whole server stopped answering. The impact is availability only, and it needs a crafted file inside a library root plus an audit started by the operator. Affects 2.0.0 to 2.7.31. The three patterns now stop at the next opening delimiter, so they run in linear time, an unclosed script or style element drops the rest of the cue, the audit preview sanitises at most 4096 characters, and the audit reads, scores and walks the library in a worker thread. Thanks to researchers at Beijing University of Posts and Telecommunications (BUPT) for the report.
+
 ### Changed
 - **A movie whose plain `Movie.srt` Bazarr records as English is no longer listed as a gap (#684).** subarr takes a sidecar's language from its filename, so a `.srt` with no language code read `srt no-lang` even when Bazarr had already read the file and indexed it as English. For movies subarr has probed, it now asks Bazarr about those files. When Bazarr lists that exact file (same folder, same byte size) as non-forced English and is not asking for English, the row is marked `via Bazarr`, hidden by default, and never queued automatically. A `via Bazarr` chip in the Coverage filter bar shows or hides those rows, and the open-gaps tile says how many there are. A plain `.srt` Bazarr records in another language stays a gap, and its tooltip names that language. `GET /api/coverage` gains `hide_via_bazarr` (default true) and `totals.via_bazarr`.
 

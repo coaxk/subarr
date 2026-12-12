@@ -90,7 +90,7 @@ class ExistingAuditService:
     async def _run(self) -> None:
         try:
             roots = [lib.fs_root for lib in self._libraries]
-            srts = discover_external_srts(roots)
+            srts = await asyncio.to_thread(discover_external_srts, roots)
             generated = self._provenance.completed_paths_since(0.0)  # all-time
 
             def on_progress(done: int, total: int) -> None:
