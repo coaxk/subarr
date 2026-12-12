@@ -159,7 +159,7 @@ def test_fresh_build_asks_bazarr_marks_the_row_and_the_default_read_hides_it(app
         d = media_root / "Movies" / t
         d.mkdir(parents=True, exist_ok=True)
         (d / f"{t}.mkv").write_bytes(b"")
-        (d / f"{t}.srt").write_text(_SRT_TEXT)
+        (d / f"{t}.srt").write_bytes(_SRT_TEXT.encode("utf-8"))
         rel = f"Movies/{t}/{t}.mkv"
         app_with_stub.app.state.probe_store.upsert(
             canonical_path=rel,
