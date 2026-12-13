@@ -7,6 +7,10 @@ breaking config changes.
 
 ## [Unreleased]
 
+## [2.7.33] - 2026-12-13
+
+**The Queue page says why a job is waiting on subgen, and a file with no audio is no longer reported as removed.**
+
 ### Added
 - **The Queue page says when subgen is loading, downloading or failed to load its model (#692).** subgen 2026.12.4 answers at once while its model loads, and a job sent then waits, minutes on a first-run download, with no reason shown. subarr now reads `model_load` from subgen's `/queue`: a banner says the model is loading or downloading, each waiting row says what it waits for, and a failed load shows subgen's error as a subgen problem with a link to Settings. An older subgen without the key looks as before.
 - The guided subgen setup offers the Whisper models the connected subgen says it can switch to (needs subarr-subgen with patch 0072: `turbo`, `distil-large-v3.5` and the other faster-whisper names), and keeps the built-in five for older subgens (#691).
