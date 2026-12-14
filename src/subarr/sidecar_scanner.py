@@ -40,12 +40,18 @@ log = logging.getLogger(__name__)
 
 # Trailing language-tag patterns Bazarr/subgen strip when matching.
 # We normalise these out before comparing video and srt stems.
+_LANG_ALTERNATIVES = (
+    "en|eng|english|fre|fr|fra|ja|jpn|ko|kor|zh|chi|cmn|"
+    "es|spa|de|ger|deu|it|ita|pt|por|ru|rus|hi|hin|ar|ara|"
+    "forced|sdh|cc"
+)
+
 _LANG_SUFFIX_RE = re.compile(
-    r"\.(en|eng|english|fre|fr|fra|ja|jpn|ko|kor|zh|chi|cmn|"
-    r"es|spa|de|ger|deu|it|ita|pt|por|ru|rus|hi|hin|ar|ara|"
-    r"forced|sdh|cc)+$",
+    rf"\.({_LANG_ALTERNATIVES})+$",
     re.IGNORECASE,
 )
+
+_LANG_TOKEN_RE = re.compile(rf"(?:{_LANG_ALTERNATIVES})+", re.IGNORECASE)
 
 
 # #560: the app-wide list, not a local copy (this one had `.wmv`, paths.py did not).
@@ -94,11 +100,10 @@ def _normalise_stem(stem: str) -> str:
     non-alphanumeric runs. Two stems normalising to the same string are
     treated as exact matches for pairing purposes."""
     lower = stem.lower()
-    while True:
-        stripped = _LANG_SUFFIX_RE.sub("", lower)
-        if stripped == lower:
-            break
-        lower = stripped
+    head, sep, tail = lower.rpartition(".")
+    while sep and _LANG_TOKEN_RE.fullmatch(tail):
+        lower = head
+        head, sep, tail = lower.rpartition(".")
     return re.sub(r"[^a-z0-9]+", " ", lower).strip()
 
 
