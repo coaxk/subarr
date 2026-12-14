@@ -2,17 +2,31 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+
+import httpx
 
 from . import paths, subgen_client
 from .libraries import Library
+from .subgen_caps import caps_to_json, combine_caps
 from .subgen_client import SubgenCapabilities
 from .subgen_generations import GenerationStore
 from .subgen_health import WorkerHealthBook
 from .subgen_workers import PRIMARY_ID, Worker
 
 log = logging.getLogger(__name__)
+
+PROBE_TIMEOUT = httpx.Timeout(connect=3.0, read=10.0, write=10.0, pool=3.0)
+
+
+@dataclass
+class WorkerQueue:
+    worker_id: str
+    queue: dict | None
+    error: str | None
 
 
 def _canonical_from_match(lib: Library, rel: str) -> str:
@@ -75,6 +89,72 @@ class SubgenPool:
 
     def caps(self, worker_id: str) -> SubgenCapabilities | None:
         return self._health.get(worker_id).caps
+
+    def _target(self, worker_id: str | None) -> str:
+        target = PRIMARY_ID if worker_id is None else worker_id
+        self.worker(target)
+        return target
+
+    async def queue(self, worker_id: str | None = None) -> dict:
+        target = self._target(worker_id)
+        try:
+            return await self.client(target).queue()
+        except Exception:
+            if self._generations is not None:
+                self._generations.bump(target)
+            raise
+
+    async def queue_cancel(self, path: str, *, worker_id: str | None = None) -> dict:
+        return await self.client(self._target(worker_id)).queue_cancel(path)
+
+    async def batch(self, directory: str, *, worker_id: str | None = None, **kw) -> tuple[int, dict]:
+        return await self.client(self._target(worker_id)).batch(directory, **kw)
+
+    async def queue_all(self, *, skip_unreachable: bool = False) -> list[WorkerQueue]:
+        enabled = self.enabled()
+        multi = self.multi()
+
+        async def read(worker: Worker) -> WorkerQueue:
+            if skip_unreachable and self._health.get(worker.id).consecutive_unreachable >= 2:
+                return WorkerQueue(worker.id, None, "marked unreachable")
+            try:
+                client = self.client(worker.id)
+                if multi:
+                    body = await client.queue(timeout=PROBE_TIMEOUT)
+                else:
+                    body = await client.queue()
+            except Exception as exc:  # noqa: BLE001 — per-worker error entry, never raise
+                if self._generations is not None:
+                    self._generations.bump(worker.id)
+                return WorkerQueue(worker.id, None, str(exc) or type(exc).__name__)
+            return WorkerQueue(worker.id, body, None)
+
+        return list(await asyncio.gather(*(read(worker) for worker in enabled)))
+
+    async def probe_worker(self, worker_id: str) -> subgen_client.SubgenCapabilities:
+        target = self._target(worker_id)
+        client = self.client(target)
+        if self.multi():
+            caps = await client.probe_capabilities(timeout=PROBE_TIMEOUT)
+        else:
+            caps = await client.probe_capabilities()
+        self._health.record_probe(target, caps)
+        if self._generations is not None:
+            if caps.reachable:
+                self._generations.save_caps(target, caps_to_json(caps))
+            else:
+                self._generations.bump(target)
+        return caps
+
+    async def probe_capabilities(self) -> subgen_client.SubgenCapabilities:
+        enabled = self.enabled()
+        if not enabled:
+            return subgen_client.SubgenCapabilities.unreachable()
+        await asyncio.gather(*(self.probe_worker(worker.id) for worker in enabled))
+        return self.combined_caps()
+
+    def combined_caps(self) -> subgen_client.SubgenCapabilities:
+        return combine_caps([(worker, self._health.get(worker.id).caps) for worker in self.enabled()])
 
     def eligible_workers(self, canonical: str | None = None) -> list[Worker]:
         eligible: list[tuple[int, int, Worker]] = []

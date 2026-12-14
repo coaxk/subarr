@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 import httpx
 
 if TYPE_CHECKING:
+    from subarr.subgen_generations import GenerationStore
     from subarr.subgen_health import WorkerHealthBook
     from subarr.subgen_pool import SubgenPool
     from subarr.subgen_workers import Worker
@@ -40,6 +41,7 @@ def make_pool(
     *,
     health: WorkerHealthBook | None = None,
     eligible: bool = True,
+    generations: GenerationStore | None = None,
 ) -> tuple[SubgenPool, dict[str, list[httpx.Request]]]:
     """Build a SubgenPool whose per-worker clients use recording MockTransports.
 
@@ -74,7 +76,12 @@ def make_pool(
         )
         return client
 
-    pool = SubgenPool(workers, health=health, client_factory=factory)
+    pool = SubgenPool(
+        workers,
+        health=health,
+        generations=generations,
+        client_factory=factory,
+    )
 
     if eligible:
         caps = dataclasses.replace(
