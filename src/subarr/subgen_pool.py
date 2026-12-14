@@ -70,6 +70,7 @@ class SubgenPool:
         self._clients: dict[str, subgen_client.SubgenClient] = {
             w.id: client_factory(w) for w in self._workers
         }
+        self._saved_caps_json: dict[str, str] = {}
 
     @property
     def workers(self) -> tuple[Worker, ...]:
@@ -108,13 +109,35 @@ class SubgenPool:
         self.worker(target)
         return target
 
+    def _bump(self, worker_id: str) -> None:
+        if self._generations is None:
+            return
+        try:
+            self._generations.bump(worker_id)
+        except Exception as exc:  # noqa: BLE001 — generation writes are best-effort
+            log.warning("subgen generation store write failed for %s: %s", worker_id, exc)
+
+    def _save_caps(self, worker_id: str, caps: subgen_client.SubgenCapabilities) -> None:
+        if self._generations is None:
+            return
+        raw = caps_to_json(caps)
+        if self._saved_caps_json.get(worker_id) == raw:
+            return
+        try:
+            self._generations.save_caps(worker_id, raw)
+        except Exception as exc:  # noqa: BLE001 — generation writes are best-effort
+            log.warning("subgen generation store write failed for %s: %s", worker_id, exc)
+            return
+        self._saved_caps_json[worker_id] = raw
+
     async def queue(self, worker_id: str | None = None) -> dict:
         target = self._target(worker_id)
         try:
+            if self.multi():
+                return await self.client(target).queue(timeout=PROBE_TIMEOUT)
             return await self.client(target).queue()
         except Exception:
-            if self._generations is not None:
-                self._generations.bump(target)
+            self._bump(target)
             raise
 
     async def queue_cancel(self, path: str, *, worker_id: str | None = None) -> dict:
@@ -137,8 +160,7 @@ class SubgenPool:
                 else:
                     body = await client.queue()
             except Exception as exc:  # noqa: BLE001 — per-worker error entry, never raise
-                if self._generations is not None:
-                    self._generations.bump(worker.id)
+                self._bump(worker.id)
                 return WorkerQueue(worker.id, None, str(exc) or type(exc).__name__)
             return WorkerQueue(worker.id, body, None)
 
@@ -152,11 +174,10 @@ class SubgenPool:
         else:
             caps = await client.probe_capabilities()
         self._health.record_probe(target, caps)
-        if self._generations is not None:
-            if caps.reachable:
-                self._generations.save_caps(target, caps_to_json(caps))
-            else:
-                self._generations.bump(target)
+        if caps.reachable:
+            self._save_caps(target, caps)
+        else:
+            self._bump(target)
         return caps
 
     async def probe_capabilities(self) -> subgen_client.SubgenCapabilities:
@@ -212,6 +233,8 @@ class SubgenPool:
 
     async def status(self) -> dict:
         worker = self.select_worker()
+        if self.multi():
+            return await self.client(worker.id).status(timeout=PROBE_TIMEOUT)
         return await self.client(worker.id).status()
 
     async def detect_language_robust(

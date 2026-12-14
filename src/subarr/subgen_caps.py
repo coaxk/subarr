@@ -45,7 +45,11 @@ def combine_caps(per_worker: Sequence[tuple[Worker, SubgenCapabilities | None]])
     if not probed:
         return SubgenCapabilities.unreachable()
 
-    base = next((caps for worker, caps in probed if worker.is_primary), probed[0][1])
+    base = next((caps for worker, caps in probed if worker.is_primary and caps.reachable), None)
+    if base is None:
+        base = next((caps for _, caps in probed if caps.reachable), None)
+    if base is None:
+        base = next((caps for worker, caps in probed if worker.is_primary), probed[0][1])
 
     updates: dict[str, object] = {
         field: any(getattr(caps, field) for _, caps in probed) for field in LIVENESS_FIELDS
