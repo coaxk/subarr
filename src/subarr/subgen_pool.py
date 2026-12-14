@@ -12,7 +12,6 @@ import httpx
 from . import paths, subgen_client
 from .libraries import Library
 from .subgen_caps import caps_to_json, combine_caps
-from .subgen_client import SubgenCapabilities
 from .subgen_generations import GenerationStore
 from .subgen_health import WorkerHealthBook
 from .subgen_workers import PRIMARY_ID, Worker
@@ -20,6 +19,20 @@ from .subgen_workers import PRIMARY_ID, Worker
 log = logging.getLogger(__name__)
 
 PROBE_TIMEOUT = httpx.Timeout(connect=3.0, read=10.0, write=10.0, pool=3.0)
+
+
+def make_client_factory(
+    client_cls: Callable[..., subgen_client.SubgenClient],
+) -> Callable[[Worker], subgen_client.SubgenClient]:
+    """Build a per-worker client factory: the primary takes no arguments (the
+    legacy construction path), other workers pass base_url=w.url."""
+
+    def build(worker: Worker) -> subgen_client.SubgenClient:
+        if worker.is_primary:
+            return client_cls()
+        return client_cls(base_url=worker.url)
+
+    return build
 
 
 @dataclass
@@ -87,7 +100,7 @@ class SubgenPool:
             raise KeyError(worker_id)
         return self._clients[worker_id]
 
-    def caps(self, worker_id: str) -> SubgenCapabilities | None:
+    def caps(self, worker_id: str) -> subgen_client.SubgenCapabilities | None:
         return self._health.get(worker_id).caps
 
     def _target(self, worker_id: str | None) -> str:
@@ -150,8 +163,10 @@ class SubgenPool:
         enabled = self.enabled()
         if not enabled:
             return subgen_client.SubgenCapabilities.unreachable()
-        await asyncio.gather(*(self.probe_worker(worker.id) for worker in enabled))
-        return self.combined_caps()
+        results = await asyncio.gather(*(self.probe_worker(worker.id) for worker in enabled))
+        if len(results) == 1:
+            return results[0]
+        return combine_caps(list(zip(enabled, results)))
 
     def combined_caps(self) -> subgen_client.SubgenCapabilities:
         return combine_caps([(worker, self._health.get(worker.id).caps) for worker in self.enabled()])
