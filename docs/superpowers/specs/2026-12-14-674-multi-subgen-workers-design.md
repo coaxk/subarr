@@ -116,14 +116,41 @@ covers the rest of #674.
    whose probe lacks `has_queue` or `has_batch` is refused with a clear message (in the
    test button and on save). Worker 1 keeps today's vanilla-subgen compatibility mode,
    and while worker 1 lacks `/queue` no extra worker can be enabled.
+8. **Disable drains**: disabling a worker stops new work at once, hands its queued
+   (not yet processing) jobs to other workers (cancelling them on the worker), lets the
+   job it is transcribing finish there, then the worker turns off. It shows
+   "Draining (N left)" with a **Stop now** button that hands everything off at once and
+   accepts the duplicate work.
+9. **Pause keeps, and a per-worker offline policy** (Judd, 2026-12-14, on the question
+   "what if the user wants the jobs kept for that worker?"):
+   - **Pause** stops new work for the worker but keeps its jobs: anything it already
+     lists stays there, and jobs Subarr holds for it are sent back when it is resumed.
+   - Each worker has **When offline: hand off its jobs (default) / keep them for it**.
+     With "keep", its lost jobs are held in Subarr's queue marked for that worker and
+     resubmitted to it when it returns; they never go to another worker. A job it was
+     transcribing when it dropped restarts from scratch.
+   - Held jobs are kept by Subarr, not by subgen: our image bakes `QUEUE_FILE=` (off),
+     so a subgen that restarts or shuts down loses its own queue
+     (subarr-subgen `docs/port-2026.12.2-plan.md` D5).
+   - Guards: the Queue page lists held jobs per worker with **Hand off now**, and the
+     health page warns when a worker has been gone over 24 h with jobs held for it.
+10. **Priority as levels**: each worker has a level number (1 = first choice). Phase 1
+    uses the lowest level that has an eligible worker, ties broken by list order. In
+    phase 2, workers on the same level share work and higher levels stay fallback-only
+    (#674: the three PC instances on level 1, the server on level 2; #679: the PC on
+    level 1, the NAS on level 2). Shown in the UI as a level number next to each worker.
 
 ## Design (phase 1)
 
 ### Workers and settings
 
-- A worker is `{id, name, url, enabled, priority (list order), path_overrides}` where
-  `path_overrides` maps a library slug to either a subgen prefix string or the
-  not-mounted marker.
+- A worker is `{id, name, url, state, level, offline_policy, path_overrides}`:
+  `state` is `active | paused | draining | disabled` (decisions 8, 9); `level` is an
+  integer >= 1 (decision 10); `offline_policy` is `hand_off | keep` (default
+  `hand_off`); `path_overrides` maps a library slug to either a subgen prefix string or
+  the not-mounted marker. "Enabled" throughout this document means state `active`,
+  `paused` or `draining` (the worker is still polled); only `active` workers take new
+  work.
 - **Worker 1 is always the existing configuration**: its URL is `subgen_url` with the
   same env authority (`SUBGEN_URL` wins, UI cannot overwrite it), its paths are the
   libraries' own `subgen_prefix`. It cannot be deleted, only reordered or disabled when
@@ -150,8 +177,9 @@ covers the rest of #674.
   It holds one `SubgenClient` per enabled worker plus per-worker state (last caps,
   reachability, unreachable-since).
 - **Pass-through methods** (`detect_language_robust`, `asr`, `status`, the arena calls)
-  route to the **selected worker**: the highest-priority enabled worker that is
-  reachable and, when the call names a file, mounts that file's library. Path arguments
+  route to the **selected worker**: the `active` worker on the lowest level (ties by
+  list order) that is eligible (see Fable item 1 below) and, when the call names a
+  file, mounts that file's library. Path arguments
   are translated with that worker's mapping. With no eligible worker they raise the
   same `SubgenUnavailable` callers already handle.
 - **Queue methods** become worker-explicit inside the pool API used by the feeder,
@@ -189,8 +217,9 @@ covers the rest of #674.
 ### Feeder (phase 1 routing)
 
 - Each tick: `queue_all()`. Eligible workers for a job = enabled, reachable (per the
-  watchdog), and mounting the job's library. Phase 1 picks the **first eligible in
-  priority order**; depth and capacity (`queue_target_depth`,
+  watchdog), and mounting the job's library; a job held for a worker (offline policy
+  `keep`, or a paused worker's job) is eligible only for that worker. Phase 1 picks the
+  **first eligible by level, then list order**; depth and capacity (`queue_target_depth`,
   `concurrent_transcriptions`) are computed against **that worker's** queue and caps.
 - `_inflight` reservations become keyed by `(worker_id, sg_path)`.
 - The "already in subgen's queue, adopt instead of resubmit" rule checks **every**
@@ -215,11 +244,11 @@ covers the rest of #674.
   "Lost on restart" path instead. A detected **restart** of a worker triggers the same
   hand-off immediately for the jobs it no longer lists (decision 6). Details of the
   store method, statuses and outcome are in "Resolved after the builder check" item 6.
-- **Return of the original worker**: on its next good `/queue`, any listed path whose
-  job was handed off from it is cancelled there via `queue_cancel` when its caps
-  support it; otherwise left to finish, and the completion watcher ignores completions
-  it reports for a job now owned by another worker (the sidecar it writes is accepted
-  on disk; no second ledger row).
+- **Return of the original worker**: see "Resolved after the Fable review" item 2,
+  which replaces the first draft's rule here.
+- **When the hand-off fires** is decided by the per-worker generation rule in Fable
+  item 1, not by the grace timer alone; a worker with offline policy `keep` holds its
+  jobs instead of handing them off (decision 9).
 - The **outage banner** shows only when no enabled worker is reachable. A per-worker
   "offline since" appears on that worker's dashboard tile instead.
 
@@ -236,7 +265,9 @@ covers the rest of #674.
   are true when **any** enabled worker is reachable and has them, so one worker being
   off never blocks scans, the watcher or the dashboard. **Feature flags** (the
   `per_request_task`, `audio_language_override`, `ignore_forced_subtitles`, ... family)
-  are true only when true on every enabled worker; `queue_cancel` is read per worker
+  are true only when true on every enabled worker **that has been probed**, and this
+  combined value is used ONLY for settings/UI gates and planning defaults; the send
+  path reads the dispatch worker's own caps (Fable item 4). `queue_cancel` is read per worker
   wherever a cancel targets a specific worker; `concurrent_transcriptions` and `runtime_models` stay per worker
   (the feeder and setup flow read the worker they act on); identity fields
   (`version`, `patch_rev`, `is_subarr_subgen`) come from worker 1. *(My call: keeps all
@@ -251,6 +282,14 @@ covers the rest of #674.
 - Queue page: Processing and Queued gain a worker label per row when more than one
   worker is configured; history rows show the worker; a handed-off job shows
   "handed off from <name>".
+- Held jobs (offline policy `keep`, or a paused worker) appear in the Pending list as
+  "held for <name>" with a **Hand off now** action that clears the hold (it does not
+  count against `handoff_count`, because the user chose it).
+- Settings worker list: per worker a level number, a state control (Active / Pause /
+  Disable, with "Draining (N left)" and **Stop now** while draining) and the When
+  offline choice.
+- Health page: a warning when a worker has been unreachable over 24 h with jobs held
+  for it.
 - Dashboard: one subgen tile per worker (single worker: today's tile unchanged).
 
 ## Resolved after the builder check (2026-12-14)
@@ -297,8 +336,9 @@ Each item below is my call (main session) unless marked Judd.
 8. **A settings save rebuilds the whole pool.** `_rebuild_runtime_clients` builds a new
    `SubgenPool` from worker 1 plus `subgen_workers`; per-worker watchdog state and
    `_inflight` reservations for workers that still exist (same id) are carried over,
-   and those for removed workers are dropped. A removed or disabled worker's
-   `submitted` jobs are handed off as if it were unreachable past the grace period.
+   and those for removed workers are dropped. **Superseded by decision 8**: disabling
+   or removing a worker drains it (it stays in the pool, polled, until its draining
+   completes or Stop now is pressed); it is never dropped with jobs still on it.
 9. **Webhook matching.** The webhook path is mapped through **every** worker's prefixes;
    the candidate canonical paths are looked up in the open ledger, and the webhook
    completes the open row for that canonical path whichever worker owns it, because a
@@ -312,9 +352,89 @@ Each item below is my call (main session) unless marked Judd.
 12. **Test seam**: `SubgenPool` takes an optional client factory
     (`(worker) -> SubgenClient`) so tests inject `httpx.MockTransport` per worker.
 
+## Resolved after the Fable review (2026-12-14)
+
+A cold review on the Fable model, checked against the code by the main session (the
+watcher's immediate NO_OUTPUT close, the feeder's `next_pending(1)` loop, the runner's
+caps re-read at `/batch` time and the unauthenticated webhook were all confirmed).
+Items are main-session calls unless marked Judd. These items override anything earlier
+in this document that they contradict.
+
+1. **One arbiter for "a job vanished": per-worker generations.** (MUST-FIX: a quick
+   reboot let the 5 s feeder sweep delete rows and the watcher close them NO_OUTPUT,
+   with a 7-day hold, before the 30 s watchdog saw the restart.)
+   - Each worker has a **generation** integer, bumped on every failed `/queue` or probe
+     read and on every detected restart, and bumped for **every** worker when Subarr
+     starts. It is persisted per worker (a small table or a column on a workers table in
+     migration 036) so a Subarr restart cannot lose it.
+   - `pending_queue.submitted_generation` and `subs_generated.submitted_generation`
+     record the owner's generation at submit.
+   - When a job's path is missing from its owner's **readable** `/queue`:
+     - generation unchanged since submit: today's behaviour (watcher verdict
+       written / wait / NO_OUTPUT; feeder sweep after 60 s);
+     - generation changed: the job was lost, not finished. **Neither** the sweep nor the
+       NO_OUTPUT verdict may act on it; the hand-off logic owns it: offline policy
+       `hand_off` and `handoff_count == 0` → hand off; policy `keep` or a paused worker →
+       hold for that worker; `handoff_count >= 1` → "Lost on restart". A sidecar already
+       on disk still completes it as `written` first.
+   - The grace period now only governs jobs on a worker that is still **unreachable**:
+     after `SUBGEN_HANDOFF_GRACE_S` (default 300, measured with `time.monotonic()`, and
+     only after at least 2 consecutive failed probes) its jobs follow the same rule.
+2. **Return of the original worker** (MUST-FIX: adopting a job and cancelling it
+   contradicted each other, and adopting wrote no ledger row):
+   - The job is still `pending` (not yet resubmitted): the original worker **keeps
+     it**; it is re-adopted as `submitted` to that worker with a **new open ledger
+     row** and the current generation; `handoff_count` is not increased.
+   - The job is `submitted` to another worker: cancel it on the original worker via
+     `queue_cancel`. If cancel is unsupported or refused (it is processing), let it
+     finish; whichever worker's output lands first completes the open row as
+     `written`; the other worker's job is then cancelled if still queued, else left
+     to finish (it overwrites the same sidecar name).
+   - Adoption anywhere always writes a ledger row (fixes today's gap at
+     `pending_feeder.py` adopt branch for this path).
+3. **Disabling drains** (MUST-FIX: a settings click caused two workers on one file).
+   Judd's decision 8, plus pause and the offline policy (decision 9).
+4. **Dispatch reads the dispatch worker's caps** (MUST-FIX: `scan_runner.py` re-reads
+   caps at `/batch` time and would drop the per-file `task` whenever any worker lacked
+   it). `ScanRunner` gets the worker's caps through the pool, never the combined
+   snapshot. A worker that has never been probed is excluded from the combined ALL and
+   is ineligible for work; each worker's last good caps are persisted (with the worker
+   config) and used for the combined snapshot until its first probe after a restart.
+5. **No hung worker stalls the others** (SHOULD). `queue_all()` and the watchdog's
+   probes run per worker concurrently (`asyncio.gather`), each with a short timeout
+   (connect 3 s, read 10 s for `/queue` and `/status`); a worker the watchdog marks
+   unreachable is not polled by the feeder or watcher that tick. `/batch` and `/asr`
+   keep their current long timeouts.
+6. **Hand-off is one transaction, and `handed_off` is excluded everywhere** (SHOULD).
+   The pending reset, scan result update and ledger close happen in a single SQLite
+   transaction (all three tables are in the one DB). The plan must list every reader of
+   closed ledger rows (`completed_at IS NOT NULL`, `outcome`), at least
+   `completed_paths_since`, `completed_without_bazarr`, `no_output_paths_since`,
+   `routers/home.py`, `retime_tune.py`, and exclude `handed_off` in each, with a test
+   per reader. Downgrade: a pre-036 build would read `handed_off` rows as completed;
+   the release notes say so, and no newer-schema guard is added (consistent with
+   `migrate.py` today).
+7. **The feeder iterates a snapshot** (SHOULD: skipping a job inside the
+   `next_pending(1)` loop would spin forever). Each tick takes a snapshot of pending
+   jobs in order and walks it, skipping ineligible ones, until the chosen workers are
+   full.
+8. **The webhook acts only on real output** (SHOULD: it is unauthenticated by default).
+   It completes a row or cancels anything only when the sidecar exists on disk for the
+   matched canonical path; otherwise it logs at INFO and does nothing.
+9. **Monotonic grace with a probe floor** (SHOULD), folded into item 1.
+10. **Levels** (CONSIDER): adopted as Judd's decision 10.
+11. **Folder jobs are never handed off** (CONSIDER). A folder-level job's path never
+    appears in `/queue`, so it is submitted to one worker, is outside the hand-off and
+    held-job rules, and is swept as today. The Queue page labels it with its worker.
+
+Kept, as the review recommended: the per-worker sweep exemption for a worker whose
+`/queue` could not be read, and the once-per-job hand-off cap stored on the row.
+
 ## Phase 2 (outline, not planned yet)
 
-- Feeder picks the **least-loaded eligible** worker (queue depth relative to its
+- Within the lowest level that has an eligible worker, the feeder picks the
+  **least-loaded eligible** worker on that level (decision 10; higher levels stay
+  fallback-only) (queue depth relative to its
   concurrency) instead of the first; `queue_target_depth` applies per worker.
 - The adopt-not-resubmit check across all queues and the per-worker reservations from
   phase 1 are what keep one file off two workers.
