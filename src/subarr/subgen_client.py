@@ -443,9 +443,10 @@ class SubgenClient:
     async def aclose(self) -> None:
         await self._client.aclose()
 
-    async def queue(self) -> dict[str, Any]:
+    async def queue(self, timeout: httpx.Timeout | None = None) -> dict[str, Any]:
         try:
-            r = await self._client.get("/queue")
+            get_kwargs = {} if timeout is None else {"timeout": timeout}
+            r = await self._client.get("/queue", **get_kwargs)
         except httpx.HTTPError as e:
             raise SubgenUnavailable(f"subgen /queue failed: {e}") from e
         if r.status_code != 200:
@@ -510,9 +511,10 @@ class SubgenClient:
         except ValueError as e:
             raise SubgenUnavailable(f"subgen /detect_language_robust returned non-json: {e}") from e
 
-    async def status(self) -> dict[str, Any]:
+    async def status(self, timeout: httpx.Timeout | None = None) -> dict[str, Any]:
         try:
-            r = await self._client.get("/status")
+            get_kwargs = {} if timeout is None else {"timeout": timeout}
+            r = await self._client.get("/status", **get_kwargs)
         except httpx.HTTPError as e:
             raise SubgenUnavailable(f"subgen /status failed: {e}") from e
         if r.status_code != 200:
@@ -524,7 +526,7 @@ class SubgenClient:
         except ValueError as e:
             raise SubgenUnavailable(f"subgen /status returned non-json: {e}") from e
 
-    async def probe_capabilities(self) -> SubgenCapabilities:
+    async def probe_capabilities(self, timeout: httpx.Timeout | None = None) -> SubgenCapabilities:
         """One-shot startup probe: figure out what this subgen build can do.
 
         Order of probes (cheapest first, abort on first failure):
@@ -540,9 +542,10 @@ class SubgenClient:
         Called once from app lifespan. Result cached on app.state and
         surfaced via /api/integrations/health for the UI.
         """
+        get_kwargs = {} if timeout is None else {"timeout": timeout}
         # 1. Status
         try:
-            r = await self._client.get("/status")
+            r = await self._client.get("/status", **get_kwargs)
         except httpx.HTTPError as e:
             reason = classify_probe_failure(e)
             log.warning("subgen capability probe: /status unreachable (%s): %s", reason, e)
@@ -607,7 +610,7 @@ class SubgenClient:
         patch_rev: str | None = None
         release_tag: str | None = None
         try:
-            qr = await self._client.get("/queue")
+            qr = await self._client.get("/queue", **get_kwargs)
             if 200 <= qr.status_code < 300:
                 # Sanity: must have at least 'queued' or 'processing' keys
                 try:
