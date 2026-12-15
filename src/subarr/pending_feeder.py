@@ -30,7 +30,13 @@ from collections.abc import Callable
 from typing import Any
 
 from . import paths
-from .pending_queue import STATUS_ERROR, STATUS_PENDING, PendingJob, PendingQueueStore
+from .pending_queue import (
+    STATUS_ERROR,
+    STATUS_PENDING,
+    STATUS_SUBMITTED,
+    PendingJob,
+    PendingQueueStore,
+)
 from .subgen_capacity import subgen_capacity_free
 from .subgen_client import SubgenUnavailable
 from .subgen_generations import GenerationStore
@@ -131,6 +137,9 @@ class PendingQueueFeeder:
         # monotonic submit time. Counted toward that worker's effective depth so
         # we don't re-fill a slot subgen hasn't reported yet.
         self._inflight: dict[tuple[str, str], float] = {}
+        # #674 / #679: (listing worker id, subgen-space path) pairs for which a
+        # duplicate cancel was already attempted. Never retried.
+        self._cancel_tried: set[tuple[str, str]] = set()
 
     @property
     def _subgen(self):
@@ -242,6 +251,108 @@ class PendingQueueFeeder:
 
     # ── one tick (public for tests) ─────────────────────────────────
 
+    async def _reconcile_duplicates(
+        self,
+        subgen: Any,
+        readable: dict[str, dict],
+        paths_by_worker: dict[str, set[str]],
+        worker_by_id: dict[str, Any],
+    ) -> None:
+        """#674 / #679: reconcile a returning worker's queue with active rows.
+
+        When a worker goes offline its jobs are handed off or held, then it may
+        come back still listing a job. For each readable worker W and each
+        active (pending or submitted) row it lists:
+        (a) pending row handed off from W or held for W -> W keeps it: re-adopt
+            it as submitted to W (no cancel, no depth change);
+        (b) submitted row owned by another worker and handed off from W ->
+            cancel W's stale copy once when W supports queue/cancel;
+        (c) anything else -> leave alone.
+        """
+        active = [row for row in self._store.list() if row.status in (STATUS_PENDING, STATUS_SUBMITTED)]
+        handled: set[str] = set()
+        for w in readable:
+            worker = worker_by_id[w]
+            listed = paths_by_worker[w]
+            for row in active:
+                if row.id in handled:
+                    continue
+                try:
+                    sg = _to_subgen_path(row.canonical_path, worker)
+                except paths.PathOutsideRootError:
+                    continue  # W cannot list this path
+                if sg not in listed:
+                    continue
+
+                held_for_w = row.worker_id is not None and owner_worker_id(row.worker_id) == w
+                if row.status == STATUS_PENDING and (row.handed_off_from == w or held_for_w):
+                    self._store.mark_submitted(
+                        row.id,
+                        worker_id=storage_worker_id(w),
+                        generation=self._generation(w),
+                    )
+                    self._inflight.pop((w, sg), None)
+                    if self._adopt_recorder is not None:
+                        try:
+                            self._adopt_recorder(row, w)
+                        except Exception as exc:  # noqa: BLE001 — adopt must not break tick
+                            log.debug(
+                                "queue feeder: adopt recorder failed for %s on %s: %s",
+                                row.canonical_path,
+                                w,
+                                exc,
+                            )
+                    handled.add(row.id)
+                elif (
+                    row.status == STATUS_SUBMITTED
+                    and row.handed_off_from == w
+                    and owner_worker_id(row.worker_id) != w
+                ):
+                    # Only the ORIGINAL worker's stale copy is cancelled: a job
+                    # some other producer (Bazarr, Plex) queued on W for the same
+                    # file is not ours to cancel.
+                    key = (w, sg)
+                    if key in self._cancel_tried:
+                        continue
+                    # Mark tried FIRST: a refused/failed cancel is never retried.
+                    self._cancel_tried.add(key)
+                    handled.add(row.id)
+                    if self._worker_caps_provider is not None:
+                        caps = self._worker_caps_provider(w)
+                    else:
+                        caps = subgen.caps(w)
+                    if not getattr(caps, "queue_cancel", False):
+                        log.debug(
+                            "queue feeder: worker %s cannot cancel duplicate %s (no queue_cancel)",
+                            w,
+                            sg,
+                        )
+                        continue
+                    try:
+                        resp = await subgen.queue_cancel(sg, worker_id=w)
+                        if isinstance(resp, dict):
+                            log.info(
+                                "queue feeder: cancel duplicate %s on worker %s: cancelled=%s reason=%s",
+                                sg,
+                                w,
+                                bool(resp.get("cancelled")),
+                                resp.get("reason"),
+                            )
+                        else:
+                            log.info(
+                                "queue feeder: cancel duplicate %s on worker %s: response=%r",
+                                sg,
+                                w,
+                                resp,
+                            )
+                    except Exception as exc:  # noqa: BLE001 — cancel is best-effort
+                        log.warning(
+                            "queue feeder: cancel duplicate %s on worker %s failed: %s",
+                            sg,
+                            w,
+                            exc,
+                        )
+
     async def tick(self) -> int:
         """Submit pending jobs until subgen reaches target depth. Returns the
         number submitted this tick."""
@@ -281,11 +392,6 @@ class PendingQueueFeeder:
 
         if not readable:
             return 0
-
-        # #674: one feeder-ordered snapshot (priority DESC, position ASC,
-        # created_at ASC) walked once, so a tick always terminates. Each row is
-        # re-read before it is acted on (see below).
-        jobs = self._store.list(status=STATUS_PENDING)
 
         if pool_aware:
             worker_by_id: dict[str, Any] = {w.id: w for w in subgen.workers}
@@ -337,6 +443,21 @@ class PendingQueueFeeder:
                 continue
             pruned[(w, p)] = t
         self._inflight = pruned
+
+        # #674 / #679: only a multi-worker pool reconciles a returning worker's
+        # stale queue entries. Before the pending snapshot so a row re-adopted
+        # here is already submitted when the walk starts. Best-effort: an error
+        # must never stop the tick.
+        if pool_aware and multi:
+            try:
+                await self._reconcile_duplicates(subgen, readable, paths_by_worker, worker_by_id)
+            except Exception as exc:  # noqa: BLE001 — reconciliation must not break tick
+                log.warning("queue feeder: duplicate reconciliation failed: %s", exc)
+
+        # #674: one feeder-ordered snapshot (priority DESC, position ASC,
+        # created_at ASC) walked once, so a tick always terminates. Each row is
+        # re-read before it is acted on (see below).
+        jobs = self._store.list(status=STATUS_PENDING)
 
         reservations: dict[str, int] = {w: 0 for w in readable}
         for w, _p in self._inflight:
