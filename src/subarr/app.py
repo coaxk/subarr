@@ -1006,7 +1006,7 @@ async def lifespan(app_: FastAPI):
     # queue UI can surface the event + reconcile orphaned scan_store
     # entries. Reconciliation hook lives on the watchdog so this module
     # stays decoupled from scan_store + watcher details.
-    from .subgen_watchdog import SubgenWatchdog
+    from .subgen_watchdog import SubgenWatchdog, grace_from_env
 
     async def _on_subgen_restart(old_caps, new_caps, detected_at):
         app_.state.subgen_restart_detected_at = detected_at
@@ -1073,6 +1073,9 @@ async def lifespan(app_: FastAPI):
         get_caps=_get_caps,
         set_caps=_set_caps,
         on_restart=_on_subgen_restart,
+        book=getattr(app_.state, "worker_health", None),
+        generations=getattr(app_.state, "subgen_generations", None),
+        grace_s=grace_from_env(),
     )
     app_.state.subgen_watchdog._health = app_.state.task_health  # #157 supervision
     app_.state.subgen_watchdog.start()
