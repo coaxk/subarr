@@ -24,6 +24,7 @@ from typing import AsyncIterator, Callable
 
 import functools
 
+from . import subgen_pool
 from .arena import CandidateRunner, ConfigVariant, run_arena
 from .arena_store import ArenaRun, ArenaStore  # re-exported for stable imports
 from .tournament_harness import judge_candidates
@@ -253,15 +254,38 @@ class ArenaService:
             if n is None:
                 return
             subgen = self._subgen_provider()
-            try:
-                q = await subgen.queue()
-                fails = 0
-            except Exception:  # noqa: BLE001
-                fails += 1
-                if fails >= CAPACITY_PROBE_FAIL_OPEN_AFTER:
+            if subgen_pool.is_multi_pool(subgen):
+                # #674 / #679: probe the worker the pool would route to.
+                try:
+                    worker = subgen.select_worker()
+                except Exception:  # noqa: BLE001 — unavailable = a failed read
+                    fails += 1
+                    if fails >= CAPACITY_PROBE_FAIL_OPEN_AFTER:
+                        return
+                    await asyncio.sleep(self._capacity_poll_interval_s)
+                    continue
+                n = getattr(subgen.caps(worker.id), "concurrent_transcriptions", None)
+                if n is None:
                     return
-                await asyncio.sleep(self._capacity_poll_interval_s)
-                continue
+                try:
+                    q = await subgen.queue(worker_id=worker.id)
+                    fails = 0
+                except Exception:  # noqa: BLE001
+                    fails += 1
+                    if fails >= CAPACITY_PROBE_FAIL_OPEN_AFTER:
+                        return
+                    await asyncio.sleep(self._capacity_poll_interval_s)
+                    continue
+            else:
+                try:
+                    q = await subgen.queue()
+                    fails = 0
+                except Exception:  # noqa: BLE001
+                    fails += 1
+                    if fails >= CAPACITY_PROBE_FAIL_OPEN_AFTER:
+                        return
+                    await asyncio.sleep(self._capacity_poll_interval_s)
+                    continue
             processing = q.get("processing_count")
             if not isinstance(processing, int):
                 processing = len(q.get("processing") or [])

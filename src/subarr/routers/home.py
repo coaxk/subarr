@@ -28,6 +28,8 @@ from typing import Any
 
 from fastapi import APIRouter, Request
 
+from .. import subgen_pool
+
 log = logging.getLogger(__name__)
 router = APIRouter(prefix="/api")
 
@@ -61,7 +63,7 @@ async def _build_dashboard(state) -> dict[str, Any]:
     next_run = _next_run_block(state)
     activity = _activity_block(state)
     integrations = await integrations_task
-    return {
+    out = {
         "generated_at": time.time(),
         "stages": stages,
         "integrations": integrations,
@@ -72,6 +74,58 @@ async def _build_dashboard(state) -> dict[str, Any]:
         # dashboard shows a persistent banner once this has lasted a while.
         "subgen_outage": _subgen_outage_block(state),
     }
+    # #674 / #679: one tile per configured worker, only for a multi-worker pool.
+    if subgen_pool.is_multi_pool(getattr(state, "subgen", None)):
+        out["subgen_worker_tiles"] = _subgen_worker_tiles(state)
+    return out
+
+
+def _subgen_worker_tiles(state) -> list[dict[str, Any]]:
+    """#674 / #679: one dashboard tile per configured worker (multi pool).
+
+    Built from the worker's own health runtime; any failure yields [] so a
+    broken health book can never take the whole dashboard down.
+    """
+    try:
+        tiles: list[dict[str, Any]] = []
+        pool = state.subgen
+        for worker in pool.workers:
+            rt = pool.health.get(worker.id)
+            caps = rt.caps
+            if worker.state == "disabled":
+                status = "off"
+            elif pool.health.is_eligible(worker.id):
+                status = "ok"
+            else:
+                status = "error"
+            version = caps.version if caps and caps.version else "?"
+            if worker.state != "active":
+                extra = worker.state
+            elif rt.consecutive_unreachable >= 1 and rt.unreachable_since_wall is not None:
+                extra = (
+                    f"unreachable for {_format_outage(time.time() - rt.unreachable_since_wall)} "
+                    f"({rt.last_failure_cause or 'transport'})"
+                )
+            elif caps and caps.is_subarr_subgen:
+                extra = "subarr-subgen"
+            elif caps and caps.reachable:
+                extra = "vanilla — compat mode"
+            else:
+                extra = "unreachable"
+            tiles.append(
+                {
+                    "id": worker.id,
+                    "name": worker.name,
+                    "status": status,
+                    "version": version,
+                    "extra": extra,
+                    "offline_since": rt.unreachable_since_wall if rt.consecutive_unreachable >= 1 else None,
+                }
+            )
+        return tiles
+    except Exception as e:  # noqa: BLE001 — tiles must never fail the dashboard
+        log.debug("subgen worker tiles error: %s", e)
+        return []
 
 
 def _format_outage(seconds: float) -> str:
@@ -236,7 +290,55 @@ async def _stages_block(state) -> list[dict[str, Any]]:
     )
     try:
         caps = getattr(state, "subgen_caps", None)
-        if caps and caps.has_queue:
+        if caps and caps.has_queue and subgen_pool.is_multi_pool(state.subgen):
+            # #674 / #679: sum every worker's queue (worker order). The docker
+            # progress read belongs to the primary's container, so a first
+            # processing item owned by another worker only names that worker.
+            entries = await state.subgen.queue_all()
+            proc_rows: list[tuple[Any, dict]] = []
+            queued_count = 0
+            for entry in entries:
+                q = entry.queue
+                if not isinstance(q, dict):
+                    continue  # unreachable/unreadable worker: skipped
+                worker = state.subgen.worker(entry.worker_id)
+                raw_proc = q.get("processing") or []
+                if isinstance(raw_proc, (list, tuple)):
+                    for t in raw_proc:
+                        if isinstance(t, dict):
+                            proc_rows.append((worker, t))
+                raw_queued = q.get("queued") or []
+                if isinstance(raw_queued, (list, tuple)):
+                    queued_count += sum(1 for t in raw_queued if isinstance(t, dict))
+            active_count = len(proc_rows)
+            scanning_count = active_count + queued_count
+            live = bool(proc_rows)
+            if proc_rows:
+                first_worker, first_item = proc_rows[0]
+                top = first_item.get("path", "")
+                if first_worker.is_primary:
+                    top_meta = "subgen · in flight"
+                    # Live progress of the CURRENT job. Reuse the queue
+                    # endpoint's matcher and only read subgen's logs when
+                    # something is actually transcribing.
+                    docker_ops = getattr(state, "docker", None)
+                    if docker_ops is not None:
+                        try:
+                            from .queue import match_progress
+
+                            pm = await docker_ops.recent_progress(tail=80)
+                            prog = match_progress(top, pm)
+                            if prog and prog.get("pct") is not None:
+                                progress_pct = int(prog["pct"])
+                                eta = prog.get("eta")
+                                top_meta = f"subgen · {progress_pct}%" + (
+                                    f" · ETA {eta}" if eta and eta != "?" else ""
+                                )
+                        except Exception as e:
+                            log.debug("stages: scanning progress error: %s", e)
+                else:
+                    top_meta = f"subgen · in flight on {first_worker.name}"
+        elif caps and caps.has_queue:
             q = await state.subgen.queue()
             processing = q.get("processing") or []
             active_count = len(processing)  # #97: in-flight (may be >1)

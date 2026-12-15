@@ -29,10 +29,11 @@ from collections.abc import Callable
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
 
+from .. import subgen_pool, subgen_workers
 from ..audio_lang_store import resolve_audio_language_override
 from ..config import settings
 from ..log_safe import scrub
-from ..paths import PathOutsideRootError, canonical_to_fs, library_label
+from ..paths import PathOutsideRootError, canonical_to_fs, library_label, match_subgen_path
 from ..scan_runner import batch_reply_is_no_audio, valid_skip_reasons
 from ..scan_store import (
     PATH_STATUS_EMPTY,
@@ -465,6 +466,7 @@ def _build_history_view(
     no_output_paths: set | None = None,
     active_paths: dict[str, float] | None = None,
     explain_skip: Callable[[str], dict | None] | None = None,
+    worker_names: dict[str, str] | None = None,
 ) -> tuple[list[dict], dict]:
     """Flatten scans → per-path outcome rows + category counts. Pure (no app
     state) so it can run in a worker thread and be cached. The expensive bit is
@@ -481,7 +483,12 @@ def _build_history_view(
     because the feeder writes a job's own scan row after queueing it and a
     submitted job can outlive its failure by up to the orphan grace. The newest
     row that is shown carries `retries` = how many such rows it replaced. Older
-    successful rows are kept."""
+    successful rows are kept.
+
+    #674 / #679: `worker_names` (id -> name) is passed only for a multi-worker
+    pool; when it is None rows are exactly as before. With it, every row gains
+    worker_id/worker_name (a removed worker shows its id as the name) and a
+    handed_off row also gains handed_off_from_name."""
     history: list[dict] = []
     counts = {"ok": 0, "skipped": 0, "error": 0, "running": 0, "orphaned": 0}
     active = active_paths or {}
@@ -534,6 +541,14 @@ def _build_history_view(
                 # path; fail-soft to library 0 — no chip on single-library).
                 "library": library_label(r.path),
             }
+            if worker_names is not None:
+                # #674 / #679: worker-aware history rows only in a multi pool.
+                wid = subgen_workers.owner_worker_id(r.worker_id)
+                wname = worker_names.get(wid, wid)
+                row["worker_id"] = wid
+                row["worker_name"] = wname
+                if r.status == PATH_STATUS_HANDED_OFF:
+                    row["handed_off_from_name"] = wname
             history.append(row)
             newest.setdefault(r.path, row)
     return history, counts
@@ -622,13 +637,30 @@ async def _refresh_history_cache(request: Request, history_window_s: int, cache_
         since = time.time() - history_window_s
         scans = store.list_recent(since_epoch=since, limit=500)
         live_paths: set[str] = set()
-        try:
-            q = await request.app.state.subgen.queue()
-            for t in (q.get("processing") or []) + (q.get("queued") or []):
-                if isinstance(t, dict) and t.get("path"):
-                    live_paths.add(os.path.basename(t["path"]))
-        except Exception:  # nosec B110 — best-effort dedup; stale is fine
-            pass
+        worker_names: dict[str, str] | None = None
+        subgen = request.app.state.subgen
+        if subgen_pool.is_multi_pool(subgen):
+            # #674 / #679: dedup against every worker's items.
+            worker_names = {w.id: w.name for w in subgen.workers}
+            try:
+                entries = await subgen.queue_all()
+                for entry in entries:
+                    q = entry.queue
+                    if not isinstance(q, dict):
+                        continue
+                    for t in (q.get("processing") or []) + (q.get("queued") or []):
+                        if isinstance(t, dict) and t.get("path"):
+                            live_paths.add(os.path.basename(t["path"]))
+            except Exception:  # nosec B110 — best-effort dedup; stale is fine
+                pass
+        else:
+            try:
+                q = await request.app.state.subgen.queue()
+                for t in (q.get("processing") or []) + (q.get("queued") or []):
+                    if isinstance(t, dict) and t.get("path"):
+                        live_paths.add(os.path.basename(t["path"]))
+            except Exception:  # nosec B110 — best-effort dedup; stale is fine
+                pass
         completed_paths = await asyncio.to_thread(request.app.state.provenance.completed_paths_since, since)
         no_output_paths = await asyncio.to_thread(request.app.state.provenance.no_output_paths_since, since)
         active_paths = await asyncio.to_thread(_pending_active_paths, request)
@@ -640,6 +672,7 @@ async def _refresh_history_cache(request: Request, history_window_s: int, cache_
             no_output_paths,
             active_paths,
             _skip_explainer(request),
+            worker_names,
         )
         c.update(key=cache_key, built_at=time.time(), history=history, counts=counts)
     except Exception as e:
@@ -648,8 +681,157 @@ async def _refresh_history_cache(request: Request, history_window_s: int, cache_
         c["refreshing"] = False
 
 
+def _multi_queue_items(queue_body: dict, worker) -> tuple[list[dict], list[dict]]:
+    """The kept processing/queued items of one worker's /queue body (#674, #679).
+
+    Copies each kept item so the worker's own subgen path stays the cancel key,
+    and adds worker_id/worker_name. A path must map onto a library THAT worker
+    mounts (per-worker path_overrides); when no library is configured, fall
+    back to the configured library prefixes.
+    """
+    kept_lists: list[list[dict]] = []
+    for key in ("processing", "queued"):
+        raw = queue_body.get(key)
+        if not isinstance(raw, (list, tuple)):
+            raw = []
+        kept: list[dict] = []
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            path = item.get("path")
+            if not isinstance(path, str):
+                continue
+            if settings.libraries:
+                if match_subgen_path(path, worker) is None:
+                    continue
+            elif not _is_library_job(item, _subgen_library_prefixes()):
+                continue
+            copy = dict(item)
+            copy["worker_id"] = worker.id
+            copy["worker_name"] = worker.name
+            kept.append(copy)
+        kept_lists.append(kept)
+    return kept_lists[0], kept_lists[1]
+
+
+async def _get_queue_multi(
+    request: Request,
+    pool,
+    docker_ops,
+    history_window_s: int,
+    worker_id: str | None,
+) -> dict:
+    """#674 / #679: GET /api/queue over a multi-worker pool.
+
+    Only reached when subgen_pool.is_multi_pool(pool) is true; the single-worker
+    path in get_queue stays exactly as it was.
+    """
+    if worker_id is not None:
+        try:
+            pool.worker(worker_id)
+        except KeyError:
+            raise HTTPException(404, detail="unknown worker")
+
+    entries = await pool.queue_all()
+    processing: list[dict] = []
+    queued: list[dict] = []
+    worker_errors: dict[str, str] = {}
+    considered = 0
+    live_paths: set[str] = set()
+    for entry in entries:
+        q = entry.queue
+        if not isinstance(q, dict):
+            if worker_id is None or entry.worker_id == worker_id:
+                considered += 1
+                worker_errors[entry.worker_id] = entry.error or "unreadable"
+            continue
+        # History dedup covers every worker's items, whatever ?worker_id says.
+        for key in ("processing", "queued"):
+            raw = q.get(key)
+            if isinstance(raw, (list, tuple)):
+                for t in raw:
+                    if isinstance(t, dict) and t.get("path"):
+                        live_paths.add(os.path.basename(t["path"]))
+        if worker_id is not None and entry.worker_id != worker_id:
+            continue
+        considered += 1
+        worker = pool.worker(entry.worker_id)
+        proc, queued_items = _multi_queue_items(q, worker)
+        processing.extend(proc)
+        queued.extend(queued_items)
+
+    # Progress only for the primary worker's items: the docker log read is the
+    # primary's container. Matching is restricted to primary items too.
+    primary_id = subgen_workers.PRIMARY_ID
+    primary_processing = [t for t in processing if t.get("worker_id") == primary_id]
+    if primary_processing:
+        progress_map = await docker_ops.recent_progress(tail=80)
+        if progress_map:
+            for task in primary_processing:
+                prog = match_progress(task.get("path", ""), progress_map)
+                if prog is not None:
+                    task["progress"] = prog
+
+    live: dict = {
+        "processing": processing,
+        "queued": queued,
+        "processing_count": len(processing),
+        "queued_count": len(queued),
+    }
+    if worker_errors:
+        live["worker_errors"] = worker_errors
+        if considered and len(worker_errors) == considered:
+            live["subgen_error"] = next(iter(worker_errors.values()))
+
+    names = tuple((w.id, w.name) for w in pool.workers)
+    cache_key = (history_window_s, names)
+    worker_names = {w.id: w.name for w in pool.workers}
+    now = time.time()
+    c = _hist_cache(request.app.state)
+    if c["key"] == cache_key and c["built_at"] > 0:
+        history = c["history"]
+        counts = c["counts"]
+        if now - c["built_at"] >= _HIST_TTL_S:
+            asyncio.create_task(_refresh_history_cache(request, history_window_s, cache_key))
+    else:
+        # Cold cache — build synchronously this once, reusing the items already
+        # read from every worker for the dedup set.
+        store = request.app.state.scans
+        since = now - history_window_s
+        scans = store.list_recent(since_epoch=since, limit=500)
+        completed_paths = await asyncio.to_thread(request.app.state.provenance.completed_paths_since, since)
+        no_output_paths = await asyncio.to_thread(request.app.state.provenance.no_output_paths_since, since)
+        active_paths = await asyncio.to_thread(_pending_active_paths, request)
+        history, counts = await asyncio.to_thread(
+            _build_history_view,
+            scans,
+            live_paths,
+            completed_paths,
+            no_output_paths,
+            active_paths,
+            _skip_explainer(request),
+            worker_names,
+        )
+        c.update(key=cache_key, built_at=now, history=history, counts=counts)
+
+    arena = getattr(request.app.state, "arena", None)
+    arena_active = arena.inflight_count() if arena is not None else 0
+
+    return {
+        **live,
+        "history": history,
+        "history_counts": counts,
+        "history_window_s": history_window_s,
+        "arena_active": arena_active,
+    }
+
+
 @router.get("/queue")
-async def get_queue(request: Request, history_window_s: int = _DEFAULT_HISTORY_WINDOW_S) -> dict:
+async def get_queue(
+    request: Request,
+    history_window_s: int = _DEFAULT_HISTORY_WINDOW_S,
+    worker_id: str | None = None,
+) -> dict:
     """Featured Queue: live subgen + recent subarr scan history merged.
 
     Response shape:
@@ -673,6 +855,12 @@ async def get_queue(request: Request, history_window_s: int = _DEFAULT_HISTORY_W
     """
     client = request.app.state.subgen
     docker_ops = request.app.state.docker
+
+    # #674 / #679: a multi-worker pool gets the worker-aware view. With one
+    # worker (or a bare client) everything below is today's code and today's
+    # JSON, byte for byte; the worker_id param is ignored there.
+    if subgen_pool.is_multi_pool(client):
+        return await _get_queue_multi(request, client, docker_ops, history_window_s, worker_id)
 
     # LIVE (subgen). Soft-fail: if subgen is down, history is still useful.
     live: dict = {"processing": [], "queued": [], "processing_count": 0, "queued_count": 0}
@@ -943,6 +1131,8 @@ class RequeueRequest(BaseModel):
 # #58: subgen-side cancel. Proxies to subarr-subgen v4.4 POST /queue/cancel.
 class CancelRequest(BaseModel):
     path: str
+    # #674 / #679: which worker to cancel on. None = primary.
+    worker_id: str | None = None
 
 
 @router.post("/queue/cancel")
@@ -967,6 +1157,31 @@ async def cancel_queued(req: CancelRequest, request: Request) -> dict:
         raise HTTPException(400, detail="path required")
     if ".." in canonical:
         raise HTTPException(400, detail=f"invalid path: {canonical!r}")
+    subgen = request.app.state.subgen
+    if subgen_pool.is_multi_pool(subgen):
+        # #674 / #679: the target worker's own caps gate the cancel, and the
+        # cancel goes to that worker only (None = primary).
+        target = req.worker_id or subgen_workers.PRIMARY_ID
+        try:
+            subgen.worker(target)
+        except KeyError:
+            raise HTTPException(404, detail="unknown worker")
+        caps = subgen.caps(target)
+        if caps is None or not getattr(caps, "queue_cancel", False):
+            raise HTTPException(
+                503,
+                detail=(
+                    "queue_cancel capability missing — upgrade subarr-subgen to v4.4+. "
+                    "Current subgen rev: " + (getattr(caps, "subarr_subgen_patch_rev", None) or "vanilla")
+                ),
+            )
+        try:
+            result = await subgen.queue_cancel(canonical, worker_id=target)
+        except SubgenUnavailable as e:
+            raise HTTPException(502, detail=f"subgen unavailable: {e}")
+        return result
+    if req.worker_id not in (None, subgen_workers.PRIMARY_ID):
+        raise HTTPException(404, detail="unknown worker")
     caps = getattr(request.app.state, "subgen_caps", None)
     if caps is None or not getattr(caps, "queue_cancel", False):
         raise HTTPException(
@@ -976,7 +1191,6 @@ async def cancel_queued(req: CancelRequest, request: Request) -> dict:
                 "Current subgen rev: " + (getattr(caps, "subarr_subgen_patch_rev", None) or "vanilla")
             ),
         )
-    subgen = request.app.state.subgen
     try:
         result = await subgen.queue_cancel(canonical)
     except SubgenUnavailable as e:
@@ -1100,8 +1314,23 @@ async def list_pending(request: Request) -> dict:
     to subgen, plus the live feed controls."""
     store = request.app.state.pending_queue
     rules = request.app.state.schedule.get_rules()
+    pending = [j.to_dict() for j in store.list(status=STATUS_PENDING)]
+    subgen = getattr(request.app.state, "subgen", None)
+    if subgen_pool.is_multi_pool(subgen):
+        # #674 / #679: D2 — a pending row with a stored worker_id is HELD for
+        # that worker. `held_for` is the worker's name (the id when unknown);
+        # None = unassigned. Only in multi; single rows stay exactly as today.
+        for job in pending:
+            wid = job.get("worker_id")
+            if wid is None:
+                job["held_for"] = None
+                continue
+            try:
+                job["held_for"] = subgen.worker(wid).name
+            except KeyError:
+                job["held_for"] = wid
     return {
-        "pending": [j.to_dict() for j in store.list(status=STATUS_PENDING)],
+        "pending": pending,
         "submitted": [j.to_dict() for j in store.list(status="submitted")],
         "counts": store.count_by_status(),
         "paused": rules.queue_paused,

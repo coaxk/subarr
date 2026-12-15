@@ -286,3 +286,20 @@ class SubgenPool:
                 await client.aclose()
             except Exception:  # noqa: BLE001 — one failing client must not stop the rest
                 log.warning("closing subgen client for worker %r failed", worker_id)
+
+
+def is_multi_pool(obj) -> bool:
+    """True only when `obj` is a multi-worker pool (#674, #679).
+
+    Requires callable `multi` and `queue_all` attributes and `multi()` true.
+    Any other object — a plain SubgenClient, a test fake with only queue(),
+    None — is False. Never raises (an exception from multi() is False).
+    """
+    multi = getattr(obj, "multi", None)
+    queue_all = getattr(obj, "queue_all", None)
+    if not callable(multi) or not callable(queue_all):
+        return False
+    try:
+        return bool(multi())
+    except Exception:  # noqa: BLE001 — a broken fake is simply not a multi pool
+        return False
