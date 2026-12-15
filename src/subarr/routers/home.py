@@ -300,7 +300,9 @@ async def _stages_block(state) -> list[dict[str, Any]]:
     written_count, top, top_meta, tail, tail_kind = 0, "", "", None, None
     try:
         recent_done = state.provenance.recent(limit=200)
-        completed = [e for e in recent_done if e.completed_at is not None]
+        # #674: a handed-off row was closed by the hand-off, not by a finished
+        # transcription — it must not count as written-back.
+        completed = [e for e in recent_done if e.completed_at is not None and e.outcome != "handed_off"]
         written_count = len(completed)
         if completed:
             top = "/" + completed[0].canonical_path
@@ -533,7 +535,11 @@ def _activity_block(state, limit: int = 10) -> list[dict[str, Any]]:
         return []
     out: list[dict[str, Any]] = []
     for e in rows:
-        if e.completed_at and e.bazarr_scan_triggered_at:
+        if e.outcome == "handed_off":
+            # #674: handed off from a dead worker, not finished — checked
+            # before the completed branches so it never reads as done.
+            kind = "handed-off"
+        elif e.completed_at and e.bazarr_scan_triggered_at:
             kind = "written-back"
         elif e.completed_at:
             kind = "scanned"

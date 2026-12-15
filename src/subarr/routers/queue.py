@@ -37,6 +37,7 @@ from ..scan_runner import batch_reply_is_no_audio, valid_skip_reasons
 from ..scan_store import (
     PATH_STATUS_EMPTY,
     PATH_STATUS_ERROR,
+    PATH_STATUS_HANDED_OFF,
     PATH_STATUS_OK,
     PATH_STATUS_ORPHANED,
     PATH_STATUS_RUNNING,
@@ -420,6 +421,15 @@ def _path_outcome_chip(
             # "Issues — silent fails" bucket, alongside sub_exists.
             "skip_reason": "file_removed",
         }
+    if status == PATH_STATUS_HANDED_OFF:
+        # #674: a dead worker's job was handed back to the pending queue, not
+        # lost and not done.
+        return {
+            "category": "handed_off",
+            "label": "handed off",
+            "detail": error
+            or "taken off a subgen worker that went offline; the job went back to the pending queue",
+        }
     return {"category": "pending", "label": status, "detail": ""}
 
 
@@ -442,7 +452,10 @@ def _hist_cache(state) -> dict:
 
 
 # #564: attempts whose failure a later attempt at the same file supersedes.
-_SUPERSEDABLE_STATUSES = frozenset({PATH_STATUS_SKIPPED, PATH_STATUS_ERROR, PATH_STATUS_ORPHANED})
+# #674: a handed-off row is dropped the same way.
+_SUPERSEDABLE_STATUSES = frozenset(
+    {PATH_STATUS_SKIPPED, PATH_STATUS_ERROR, PATH_STATUS_ORPHANED, PATH_STATUS_HANDED_OFF}
+)
 
 
 def _build_history_view(

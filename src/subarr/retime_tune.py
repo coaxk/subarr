@@ -185,9 +185,17 @@ def corpus_from_ledger(
     resolve = resolve or _default_resolve
     conn = sqlite3.connect(db_path)
     try:
-        rows = conn.execute(
-            "SELECT canonical_path FROM subs_generated WHERE completed_at IS NOT NULL"
-        ).fetchall()
+        # #674: a handed-off row (a dead worker's job closed by the hand-off)
+        # is not a finished transcription, so keep it out of the corpus. The
+        # outcome column may be absent from a minimal subs_generated table, so
+        # only add the predicate when it exists.
+        has_outcome = any(
+            col[1] == "outcome" for col in conn.execute("PRAGMA table_info(subs_generated)").fetchall()
+        )
+        sql = "SELECT canonical_path FROM subs_generated WHERE completed_at IS NOT NULL"
+        if has_outcome:
+            sql += " AND (outcome IS NULL OR outcome != 'handed_off')"
+        rows = conn.execute(sql).fetchall()
         out: list[tuple[str, str]] = []
         for (canon,) in rows:
             if limit is not None and len(out) >= limit:
