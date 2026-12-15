@@ -442,7 +442,14 @@ class PendingQueueStore:
             )
             return cur.rowcount or 0
 
-    def resolve_orphaned_submitted(self, live_subgen_paths: set[str], *, older_than_s: float) -> int:
+    def resolve_orphaned_submitted(
+        self,
+        live_subgen_paths: set[str],
+        *,
+        older_than_s: float,
+        worker=None,
+        skip=None,
+    ) -> int:
         """#336: REMOVE SUBMITTED jobs that subgen no longer reports and that were
         submitted longer ago than `older_than_s` (past the surface-in-/queue grace).
 
@@ -454,23 +461,94 @@ class PendingQueueStore:
         already-done files forever — the zombie churn that piled up orphaned
         SUBMITTED rows and starved the feeder's effective depth. A genuinely lost
         transcription re-surfaces as a coverage gap on the next walk. Returns the
-        number removed."""
+        number removed.
+
+        #674: with `worker` given, only SUBMITTED rows owned by that worker
+        (NULL / "primary" for the primary) are considered and each path is
+        translated with that worker's own prefix mapping. `skip`, when given, is
+        called only for removal candidates; returning True leaves the row in
+        place. With neither worker nor skip, this is the pre-#674 sweep exactly.
+        """
         from .paths import canonical_to_subgen_batch
 
         cutoff = time.time() - older_than_s
+        if worker is None and skip is None:
+            with self._lock:
+                rows = self._conn.execute(
+                    "SELECT id, canonical_path, submitted_at FROM pending_queue WHERE status = ?",
+                    (STATUS_SUBMITTED,),
+                ).fetchall()
+                removed = 0
+                for job_id, canonical_path, submitted_at in rows:
+                    if submitted_at is not None and submitted_at > cutoff:
+                        continue  # within grace — subgen may not have surfaced it yet
+                    if canonical_to_subgen_batch(canonical_path) not in live_subgen_paths:
+                        self._conn.execute("DELETE FROM pending_queue WHERE id = ?", (job_id,))
+                        removed += 1
+                return removed
+
+        if worker is not None:
+            jobs = self.submitted_for_worker(worker.id)
+        else:
+            with self._lock:
+                rows = self._conn.execute(
+                    f"{_SELECT} WHERE status = ? ORDER BY position ASC, created_at ASC",
+                    (STATUS_SUBMITTED,),
+                ).fetchall()
+            jobs = [_row(r) for r in rows]
+
+        candidates: list[str] = []
+        for job in jobs:
+            if job.submitted_at is not None and job.submitted_at > cutoff:
+                continue  # within grace — subgen may not have surfaced it yet
+            try:
+                if worker is not None:
+                    mapped = canonical_to_subgen_batch(job.canonical_path, worker)
+                else:
+                    mapped = canonical_to_subgen_batch(job.canonical_path)
+            except ValueError:
+                # Unmappable (outside root / not mounted): counts as not live.
+                mapped = None
+            if mapped is not None and mapped in live_subgen_paths:
+                continue  # still listed by subgen — not orphaned
+            if skip is not None and skip(job):
+                continue  # caller keeps this row (e.g. it will be handed off)
+            candidates.append(job.id)
+
+        if not candidates:
+            return 0
         with self._lock:
-            rows = self._conn.execute(
-                "SELECT id, canonical_path, submitted_at FROM pending_queue WHERE status = ?",
-                (STATUS_SUBMITTED,),
-            ).fetchall()
             removed = 0
-            for job_id, canonical_path, submitted_at in rows:
-                if submitted_at is not None and submitted_at > cutoff:
-                    continue  # within grace — subgen may not have surfaced it yet
-                if canonical_to_subgen_batch(canonical_path) not in live_subgen_paths:
-                    self._conn.execute("DELETE FROM pending_queue WHERE id = ?", (job_id,))
-                    removed += 1
+            for job_id in candidates:
+                cur = self._conn.execute(
+                    "DELETE FROM pending_queue WHERE id = ? AND status = ?",
+                    (job_id, STATUS_SUBMITTED),
+                )
+                removed += cur.rowcount
             return removed
+
+    def remove_submitted(self, job_id: str, *, owner: str) -> bool:
+        """#674: DELETE a row only while it is still SUBMITTED and owned by
+        `owner` ("primary" matches NULL or the literal "primary"). Returns
+        whether a row was deleted.
+
+        Used by the LOST decision path: the coordinator also reports LOST when
+        the row was already moved by another path (apply_handoff moved nothing),
+        so a plain remove could delete a job that was just handed off.
+        """
+        with self._lock:
+            if owner == "primary":
+                cur = self._conn.execute(
+                    "DELETE FROM pending_queue WHERE id = ? AND status = ? "
+                    "AND (worker_id IS NULL OR worker_id = ?)",
+                    (job_id, STATUS_SUBMITTED, "primary"),
+                )
+            else:
+                cur = self._conn.execute(
+                    "DELETE FROM pending_queue WHERE id = ? AND status = ? AND worker_id = ?",
+                    (job_id, STATUS_SUBMITTED, owner),
+                )
+            return cur.rowcount > 0
 
     def clear(self, status: str | None = None) -> int:
         with self._lock:

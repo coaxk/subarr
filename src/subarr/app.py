@@ -109,6 +109,7 @@ from .routers import (
     vad as r_vad,
 )
 from . import arena_explain as _arena_explain
+from . import subgen_handoff, worker_restart
 from .arena import AsrRunner
 from .arena_service import ArenaService
 from .arena_store import ArenaStore
@@ -579,6 +580,15 @@ async def lifespan(app_: FastAPI):
     # it now just activates the supervised loop. target_depth + pause read live
     # from the auto-queue rules so the API can toggle them without a restart.
     app_.state.pending_queue = PendingQueueStore(settings.db_path)
+    # #674: one hand-off coordinator, shared by the feeder's orphan sweep and
+    # the watchdog's restart / gone-worker hooks.
+    app_.state.handoff_coordinator = subgen_handoff.HandoffCoordinator(
+        db_path=settings.db_path,
+        pending=app_.state.pending_queue,
+        pool=app_.state.subgen,
+        registry=app_.state.subgen_workers,
+        generations=app_.state.subgen_generations,
+    )
 
     async def _feeder_submit(job) -> None:
         # #573/#570: decide the language here, at submit, for every producer.
@@ -696,6 +706,7 @@ async def lifespan(app_: FastAPI):
         worker_caps_provider=lambda wid: app_.state.subgen.caps(wid),
         adopt_recorder=_feeder_adopt,
         generations=getattr(app_.state, "subgen_generations", None),
+        handoff_coordinator=app_.state.handoff_coordinator,
     )
     app_.state.queue_feeder._health = app_.state.task_health  # #157 supervision
     app_.state.queue_feeder.start()
@@ -1068,57 +1079,38 @@ async def lifespan(app_: FastAPI):
     # stays decoupled from scan_store + watcher details.
     from .subgen_watchdog import SubgenWatchdog, grace_from_env
 
-    async def _on_subgen_restart(old_caps, new_caps, detected_at):
-        app_.state.subgen_restart_detected_at = detected_at
-        app_.state.subgen_restart_from = {
-            "patch_rev": getattr(old_caps, "subarr_subgen_patch_rev", None),
-            "version": getattr(old_caps, "version", None),
-        }
-        app_.state.subgen_restart_to = {
-            "patch_rev": getattr(new_caps, "subarr_subgen_patch_rev", None),
-            "version": getattr(new_caps, "version", None),
-        }
-        # #229 phase 2: reconcile orphaned scan_store entries. Walks
-        # scan_store for status=ok entries created before the restart
-        # detection, excludes those whose canonical_path appears in
-        # provenance.completed_paths_since (transcription confirmed),
-        # re-tags the rest as PATH_STATUS_ORPHANED with a clear reason.
-        # The Queue UI surfaces them in their own "Lost on restart"
-        # bucket (see queue.py history endpoint).
-        try:
-            scans = app_.state.scans
-            provenance = app_.state.provenance
-            # Look back 24h — anything older than that is from a previous
-            # session anyway. Anything completed_at >= cutoff is "real done".
-            cutoff = detected_at
-            completed = provenance.completed_paths_since(detected_at - 86400)
-            # Evidence: if subgen is reachable and still holds these items in
-            # its queue, it was a blip, not a real restart — don't orphan
-            # them. A genuine restart leaves subgen's queue empty.
-            import os as _os
+    async def _on_worker_restart(worker_id, old_caps, new_caps, detected_at):
+        if worker_id == "primary":
+            app_.state.subgen_restart_detected_at = detected_at
+            app_.state.subgen_restart_from = {
+                "patch_rev": getattr(old_caps, "subarr_subgen_patch_rev", None),
+                "version": getattr(old_caps, "version", None),
+            }
+            app_.state.subgen_restart_to = {
+                "patch_rev": getattr(new_caps, "subarr_subgen_patch_rev", None),
+                "version": getattr(new_caps, "version", None),
+            }
+        # #229 phase 2 / #674: reconcile orphaned scan_store entries for THIS
+        # worker (and, in a multi-worker pool, hand off its lost submitted
+        # jobs first). See worker_restart.reconcile_worker_restart.
+        await worker_restart.reconcile_worker_restart(
+            worker_id=worker_id,
+            detected_at=detected_at,
+            subgen=app_.state.subgen,
+            scans=app_.state.scans,
+            provenance=app_.state.provenance,
+            pending=app_.state.pending_queue,
+            coordinator=app_.state.handoff_coordinator,
+        )
 
-            live_basenames: set[str] = set()
-            try:
-                q = await app_.state.subgen.queue()
-                for t in (q.get("processing") or []) + (q.get("queued") or []):
-                    if isinstance(t, dict) and t.get("path"):
-                        live_basenames.add(_os.path.basename(t["path"]))
-            except Exception as e:
-                log.debug("orphan reconcile: subgen queue fetch failed: %s", e)
-            n = scans.mark_orphaned_before(
-                cutoff,
-                completed_paths=completed,
-                live_basenames=live_basenames,
-            )
-            log.warning(
-                "subgen restart reconciliation: %d in-flight scan_store "
-                "entries marked ORPHANED (provenance confirms %d completed "
-                "in last 24h, preserved as ok)",
-                n,
-                len(completed),
-            )
-        except Exception as e:
-            log.error("subgen restart reconciliation failed: %s", e, exc_info=True)
+    async def _on_worker_gone(worker_id):
+        # #674: a worker unreachable past the grace has its SUBMITTED jobs
+        # handed off (or held) per the arbiter's decision table.
+        await worker_restart.hand_off_gone_worker(
+            worker_id=worker_id,
+            subgen=app_.state.subgen,
+            coordinator=app_.state.handoff_coordinator,
+        )
 
     def _get_caps():
         return getattr(app_.state, "subgen_caps", None)
@@ -1132,7 +1124,8 @@ async def lifespan(app_: FastAPI):
         subgen_provider=lambda: app_.state.subgen,
         get_caps=_get_caps,
         set_caps=_set_caps,
-        on_restart=_on_subgen_restart,
+        on_worker_restart=_on_worker_restart,
+        on_worker_gone=_on_worker_gone,
         book=getattr(app_.state, "worker_health", None),
         generations=getattr(app_.state, "subgen_generations", None),
         grace_s=grace_from_env(),

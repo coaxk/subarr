@@ -29,7 +29,7 @@ import time
 from collections.abc import Callable
 from typing import Any
 
-from . import paths
+from . import paths, subgen_handoff
 from .pending_queue import (
     STATUS_ERROR,
     STATUS_PENDING,
@@ -114,6 +114,7 @@ class PendingQueueFeeder:
         worker_caps_provider: Callable[[str], Any] | None = None,
         adopt_recorder: Callable[[PendingJob, str], None] | None = None,
         generations: GenerationStore | None = None,
+        handoff_coordinator=None,
     ):
         self._store = store
         self._subgen_provider = subgen_provider
@@ -126,6 +127,7 @@ class PendingQueueFeeder:
         self._worker_caps_provider = worker_caps_provider
         self._adopt_recorder = adopt_recorder
         self._generations = generations
+        self._handoff_coordinator = handoff_coordinator
         self._task: asyncio.Task | None = None
         self._stop = asyncio.Event()
         # #169: set by kick() to wake the loop for an immediate tick (a manual
@@ -419,9 +421,68 @@ class PendingQueueFeeder:
                     n_resolved,
                 )
         else:
-            # #674: multi-worker orphan sweep is per worker and added later; a
-            # union sweep would drop rows owned by an unreadable worker.
-            pass
+            # #674: per-worker orphan sweep. A union sweep would drop rows
+            # owned by an unreadable worker, so only readable workers are
+            # swept, in `readable` order. Arbitrated rows (generation moved on
+            # while submitted) are handed to the coordinator instead of being
+            # dropped here.
+            for w in list(readable):
+                try:
+                    worker = worker_by_id[w]
+                    skip = None
+                    arbitrated: list[PendingJob] = []
+                    if self._handoff_coordinator is not None and self._generations is not None:
+
+                        def skip(
+                            job: PendingJob,
+                            _w: str = w,
+                            _jobs: list[PendingJob] = arbitrated,
+                        ) -> bool:
+                            if subgen_handoff.is_arbitrated(
+                                subgen,
+                                _w,
+                                job.submitted_generation,
+                                self._generations,
+                            ) and not subgen_handoff.is_folder_job(job.canonical_path):
+                                _jobs.append(job)
+                                return True
+                            return False
+
+                    n = self._store.resolve_orphaned_submitted(
+                        paths_by_worker[w],
+                        older_than_s=ORPHAN_GRACE_S,
+                        worker=worker,
+                        skip=skip,
+                    )
+                    if n:
+                        log.info(
+                            "queue-feeder: resolved %d orphaned SUBMITTED job(s) worker %s no longer has",
+                            n,
+                            w,
+                        )
+                    if skip is not None:
+                        for job in arbitrated:
+                            try:
+                                decision = await self._handoff_coordinator.resolve_loss(job)
+                            except Exception as exc:  # noqa: BLE001 — one job must not stop the sweep
+                                log.warning(
+                                    "queue-feeder: resolve_loss failed for job %s on worker %s: %s",
+                                    job.id,
+                                    w,
+                                    exc,
+                                )
+                                continue
+                            if decision == subgen_handoff.LOST and self._store.remove_submitted(
+                                job.id, owner=w
+                            ):
+                                log.info(
+                                    "queue-feeder: dropped lost job %s for worker %s",
+                                    job.id,
+                                    w,
+                                )
+                except Exception as exc:  # noqa: BLE001 — one worker must not stop the tick
+                    log.warning("queue-feeder: orphan sweep failed for worker %s: %s", w, exc)
+                    continue
 
         now = time.monotonic()
         # Release in-flight reservations that have surfaced in their worker's
