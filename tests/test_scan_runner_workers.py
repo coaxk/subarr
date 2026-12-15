@@ -554,6 +554,8 @@ def test_feeder_submit_threads_worker_into_scan_and_ledger(app_with_stub):
     from subarr.subgen_workers import Worker
 
     st = app_with_stub.app.state
+    # Stop the app's own feeder loop so it cannot race this direct submit.
+    app_with_stub.portal.call(st.queue_feeder.stop)
     primary = Worker("primary", "subgen", "http://p:9000")
     w2 = Worker("w2", "w2", "http://w2:9000", path_overrides={"": "/d"})
     pool, requests = make_pool({"primary": (primary, _batch_handler()), "w2": (w2, _batch_handler())})
@@ -582,6 +584,8 @@ def test_feeder_submit_threads_worker_into_scan_and_ledger(app_with_stub):
 
 def test_feeder_submit_primary_job_stores_null_worker(app_with_stub):
     st = app_with_stub.app.state
+    # Stop the app's own feeder loop so it cannot race this direct submit.
+    app_with_stub.portal.call(st.queue_feeder.stop)
     generations = st.subgen_generations
     primary_gen = generations.get("primary")
 
@@ -603,6 +607,8 @@ def test_feeder_submit_primary_job_stores_null_worker(app_with_stub):
 
 def test_feeder_submit_literal_primary_is_null(app_with_stub):
     st = app_with_stub.app.state
+    # Stop the app's own feeder loop so it cannot race this direct submit.
+    app_with_stub.portal.call(st.queue_feeder.stop)
 
     job = st.pending_queue.enqueue("TV/Show/ep.mkv", source="gaps")
     job = dataclasses.replace(job, worker_id="primary")
@@ -694,6 +700,8 @@ def _two_worker_pool_with_distinct_caps(st):
 
 def test_feeder_submit_multi_worker_job_uses_that_workers_caps(app_with_stub, monkeypatch):
     st = app_with_stub.app.state
+    # Stop the app's own feeder loop so it cannot race this direct submit.
+    app_with_stub.portal.call(st.queue_feeder.stop)
     _primary_caps, w2_caps = _two_worker_pool_with_distinct_caps(st)
     seen = _record_submit_caps(monkeypatch)
 
@@ -706,6 +714,8 @@ def test_feeder_submit_multi_worker_job_uses_that_workers_caps(app_with_stub, mo
 
 def test_feeder_submit_multi_worker_primary_job_uses_primary_caps_not_combined(app_with_stub, monkeypatch):
     st = app_with_stub.app.state
+    # Stop the app's own feeder loop so it cannot race this direct submit.
+    app_with_stub.portal.call(st.queue_feeder.stop)
     primary_caps, _w2_caps = _two_worker_pool_with_distinct_caps(st)
     seen = _record_submit_caps(monkeypatch)
 
@@ -719,6 +729,8 @@ def test_feeder_submit_multi_worker_primary_job_uses_primary_caps_not_combined(a
 
 def test_feeder_submit_single_worker_reads_subgen_caps_not_health_book(app_with_stub, monkeypatch):
     st = app_with_stub.app.state
+    # Stop the app's own feeder loop so it cannot race this direct submit.
+    app_with_stub.portal.call(st.queue_feeder.stop)
     # The health book keeps the last REACHABLE caps; subgen_caps is today's
     # source and must win with one worker (byte-identity).
     st.subgen.health.seed_caps("primary", _reachable_caps(version="2026.12.4-health"))
@@ -735,6 +747,8 @@ def test_feeder_submit_single_worker_reads_subgen_caps_not_health_book(app_with_
 
 def test_feeder_submit_legacy_client_reads_subgen_caps_even_with_worker(app_with_stub, monkeypatch):
     st = app_with_stub.app.state
+    # Stop the app's own feeder loop so it cannot race this direct submit.
+    app_with_stub.portal.call(st.queue_feeder.stop)
 
     class _Legacy:  # no `worker`: not pool-aware (D11)
         async def batch(self, directory, **kw):
