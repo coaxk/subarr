@@ -20,7 +20,6 @@ from typing import Any
 
 from .data_persistence import apply_journal_mode
 
-
 SCAN_STATUS_PENDING = "pending"
 SCAN_STATUS_RUNNING = "running"
 SCAN_STATUS_DONE = "done"
@@ -41,6 +40,7 @@ PATH_STATUS_ERROR = "error"
 # the UI surfaces them in a "Lost on restart" bucket and so the
 # completion_watcher stops waiting on them.
 PATH_STATUS_ORPHANED = "orphaned"
+PATH_STATUS_HANDED_OFF = "handed_off"
 
 
 @dataclass
@@ -52,9 +52,10 @@ class PathResult:
     error: str | None = None
     started_at: float | None = None
     finished_at: float | None = None
+    worker_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        d = {
             "path": self.path,
             "status": self.status,
             "subgen_status_code": self.subgen_status_code,
@@ -63,9 +64,12 @@ class PathResult:
             "started_at": self.started_at,
             "finished_at": self.finished_at,
         }
+        if self.worker_id is not None:
+            d["worker_id"] = self.worker_id
+        return d
 
     @classmethod
-    def from_dict(cls, d: dict[str, Any]) -> "PathResult":
+    def from_dict(cls, d: dict[str, Any]) -> PathResult:
         return cls(**d)
 
 
@@ -111,7 +115,7 @@ class ScanStore:
         with self._lock:
             self._conn.close()
 
-    def create(self, paths: list[str], reverse: bool) -> Scan:
+    def create(self, paths: list[str], reverse: bool, worker_id: str | None = None) -> Scan:
         scan = Scan(
             id=uuid.uuid4().hex[:16],
             created_at=time.time(),
@@ -119,7 +123,7 @@ class ScanStore:
             reverse=reverse,
             current_index=0,
             paths=list(paths),
-            results=[PathResult(path=p) for p in paths],
+            results=[PathResult(path=p, worker_id=worker_id) for p in paths],
         )
         with self._lock:
             self._conn.execute(
