@@ -140,6 +140,15 @@ _Q_BUCKET = f"{_SELECT} WHERE status = ? AND priority = ? AND id != ? ORDER BY p
 _Q_MINMAX = (
     "SELECT MIN(position), MAX(position) FROM pending_queue WHERE status = ? AND priority = ? AND id != ?"
 )
+_Q_SUBMITTED_FOR = f"{_SELECT} WHERE status = ? AND worker_id = ? ORDER BY position ASC, created_at ASC"
+_Q_SUBMITTED_FOR_PRIMARY = (
+    f"{_SELECT} WHERE status = ? AND (worker_id IS NULL OR worker_id = ?) "
+    "ORDER BY position ASC, created_at ASC"
+)
+_Q_HELD_FOR = f"{_SELECT} WHERE status = ? AND worker_id = ? ORDER BY position ASC, created_at ASC"
+_Q_RELEASE_HOLD = (
+    "UPDATE pending_queue SET worker_id = NULL WHERE id = ? AND status = ? AND worker_id IS NOT NULL"
+)
 
 
 def _row(r: tuple) -> PendingJob:
@@ -357,6 +366,50 @@ class PendingQueueStore:
                 "submitted_at = COALESCE(?, submitted_at), "
                 "worker_id = ?, submitted_generation = ? WHERE id = ?",
                 (STATUS_SUBMITTED, None, time.time(), worker_id, generation, job_id),
+            )
+            return cur.rowcount > 0
+
+    def submitted_for_worker(self, worker_id: str) -> list[PendingJob]:
+        """#674 / #679: SUBMITTED jobs owned by `worker_id`, in position order.
+
+        The primary worker is stored as NULL (D1), and a hold stores the literal
+        "primary" (D2), so "primary" matches both.
+        """
+        with self._lock:
+            if worker_id == "primary":
+                rows = self._conn.execute(
+                    _Q_SUBMITTED_FOR_PRIMARY,
+                    (STATUS_SUBMITTED, "primary"),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    _Q_SUBMITTED_FOR,
+                    (STATUS_SUBMITTED, worker_id),
+                ).fetchall()
+        return [_row(r) for r in rows]
+
+    def held_for(self, worker_id: str) -> list[PendingJob]:
+        """#674 / #679: PENDING rows held for `worker_id`, in position order.
+
+        Matches the stored worker_id literally, so "primary" never matches NULL.
+        """
+        with self._lock:
+            rows = self._conn.execute(
+                _Q_HELD_FOR,
+                (STATUS_PENDING, worker_id),
+            ).fetchall()
+        return [_row(r) for r in rows]
+
+    def release_hold(self, job_id: str) -> bool:
+        """#674 / #679: turn a held PENDING row back into an unassigned one.
+
+        Clears worker_id to NULL; handoff_count is untouched. True only when a
+        row actually changed.
+        """
+        with self._lock:
+            cur = self._conn.execute(
+                _Q_RELEASE_HOLD,
+                (job_id, STATUS_PENDING),
             )
             return cur.rowcount > 0
 
