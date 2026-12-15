@@ -567,6 +567,8 @@ async def lifespan(app_: FastAPI):
         subgen_provider=lambda: app_.state.subgen,
         aftercare_store=app_.state.aftercare,
         duration_lookup=_probe_duration_lookup,
+        generations=getattr(app_.state, "subgen_generations", None),
+        worker_caps_provider=lambda wid: app_.state.subgen.caps(wid),
     )
     app_.state.watcher._health = app_.state.task_health  # #157 supervision
     app_.state.watcher.start()

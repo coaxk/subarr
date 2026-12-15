@@ -824,6 +824,16 @@ async def subgen_webhook_completed(
     if extra:
         log.info("subgen completion webhook carried unknown fields: %s", extra)
 
+    from .. import pending_feeder
+
+    pool = getattr(request.app.state, "subgen", None)
+    watcher = request.app.state.watcher
+    # #674 / #679: a multi-worker pool resolves the worker that sent the
+    # webhook and cancels duplicates still queued on the others. The
+    # single-worker path below stays byte-identical to today's code (D3).
+    if pending_feeder._is_pool_aware(pool) and pool.multi() is True:
+        return await _subgen_webhook_completed_multi(payload, request, pool, watcher)
+
     from ..paths import subgen_to_canonical
 
     canonical = subgen_to_canonical(payload.file)
@@ -839,6 +849,82 @@ async def subgen_webhook_completed(
     return {
         "accepted": True,
         "canonical_path": canonical,
+        "event": payload.event,
+        "matched": matched,
+    }
+
+
+async def _subgen_webhook_completed_multi(payload, request: Request, pool, watcher) -> dict:
+    """#674 / #679: completion webhook against a multi-worker pool.
+
+    The webhook payload names the file in the reporting worker's path space;
+    several workers can map it to the same canonical path. We complete only
+    when exactly one canonical candidate still has an open ledger entry, and
+    only when its subtitle is actually on disk (a webhook can race the
+    sidecar). After completing, any duplicate still in another worker's
+    "queued" list is cancelled when that worker advertises queue_cancel.
+    """
+    from .. import paths as paths_mod
+
+    candidates: list[str] = []
+    seen: set[str] = set()
+    for worker in pool.enabled():
+        if paths_mod.match_subgen_path(payload.file, worker) is None:
+            continue
+        canonical = paths_mod.subgen_to_canonical(payload.file, worker)
+        if canonical not in seen:
+            seen.add(canonical)
+            candidates.append(canonical)
+
+    provenance = request.app.state.provenance
+    open_candidates: list[str] = []
+    for c in candidates:
+        if any(e.completed_at is None for e in provenance.query_by_path(c)):
+            open_candidates.append(c)
+
+    if len(open_candidates) == 1:
+        canonical_path = open_candidates[0]
+        matched = await watcher.complete_by_canonical(canonical_path, require_sidecar=True)
+        if matched == 0:
+            log.info(
+                "subgen completion webhook: no subtitle on disk yet for %s (canonical %s); "
+                "leaving the ledger open",
+                scrub(payload.file),
+                scrub(canonical_path),
+            )
+        else:
+            for worker_id, queued_path in watcher.queued_duplicates(canonical_path):
+                caps = pool.caps(worker_id)
+                if not getattr(caps, "queue_cancel", False):
+                    continue
+                try:
+                    await pool.queue_cancel(queued_path, worker_id=worker_id)
+                except Exception as e:  # noqa: BLE001 — cancel is best-effort
+                    log.warning(
+                        "subgen completion webhook: duplicate cancel on worker %s failed for %s: %s",
+                        worker_id,
+                        queued_path,
+                        e,
+                    )
+    else:
+        log.info(
+            "subgen completion webhook: %s has %d open candidate(s); not completing or cancelling",
+            scrub(payload.file),
+            len(open_candidates),
+        )
+        matched = 0
+        canonical_path = candidates[0] if candidates else payload.file.strip("/")
+
+    log.info(
+        "subgen completion webhook: event=%s file=%s canonical=%s matched=%d",
+        scrub(payload.event),  # webhook fields are untrusted (no auth by default)
+        scrub(payload.file),
+        scrub(canonical_path),
+        matched,
+    )
+    return {
+        "accepted": True,
+        "canonical_path": canonical_path,
         "event": payload.event,
         "matched": matched,
     }
