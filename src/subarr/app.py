@@ -130,7 +130,7 @@ from .subgen_client import SubgenClient
 from .subgen_generations import GenerationStore
 from .subgen_health import WorkerHealthBook
 from .subgen_pool import SubgenPool, make_client_factory
-from .subgen_workers import WorkerRegistry
+from .subgen_workers import WorkerRegistry, owner_worker_id, storage_worker_id
 
 
 # #157 gap-fill: the process-wide in-process log ring. Installed on the root
@@ -587,11 +587,22 @@ async def lifespan(app_: FastAPI):
         # carries a decision keeps it. Off the loop: it may stat the share.
         from .submission_language import resolve_for_job
 
+        # #674: the feeder sets the chosen worker on a copy of the job (owner
+        # form). Storage form: None = primary (D1).
+        storage = storage_worker_id(getattr(job, "worker_id", None))
+        subgen_obj = getattr(app_.state, "subgen", None)
+        pool_aware = hasattr(subgen_obj, "worker")
+        pool_multi = bool(pool_aware and hasattr(subgen_obj, "multi") and subgen_obj.multi())
+        if not pool_aware or (storage is None and not pool_multi):
+            dispatch_caps = getattr(app_.state, "subgen_caps", None)
+        else:
+            dispatch_caps = subgen_obj.caps(owner_worker_id(storage))
+
         decision = await asyncio.to_thread(
             resolve_for_job,
             job,
             store=getattr(app_.state, "audio_lang", None),
-            caps=getattr(app_.state, "subgen_caps", None),
+            caps=dispatch_caps,
             probe_store=getattr(app_.state, "probe_store", None),
         )
         # #633: the Whisper task per file (a job's own `task` wins; a folder may
@@ -604,19 +615,37 @@ async def lifespan(app_: FastAPI):
             plan_job_dispatch,
             job,
             decision,
-            caps=getattr(app_.state, "subgen_caps", None),
+            caps=dispatch_caps,
             probe_store=getattr(app_.state, "probe_store", None),
             enabled=settings.per_file_task_enabled,
             wanted=settings.per_file_task_wanted,
         )
-        scan = app_.state.scans.create(paths, reverse=False)
+        scan = app_.state.scans.create(paths, reverse=False, worker_id=storage)
         app_.state.runner.start(
             scan,
             audio_language_override=decision.override,
             ignore_forced=job.ignore_forced,
             bypass_skip=decision.bypass_skip,
             path_tasks=path_tasks,
+            worker_id=storage,
         )
+        # #674: the generation the worker is at now; a later bump means the job
+        # was arbitrated (handed off) while it sat in the queue. Best-effort: a
+        # generation read that raises is logged and records None, never blocks
+        # the submit.
+        generations = getattr(app_.state, "subgen_generations", None)
+        if generations is None:
+            gen = None
+        else:
+            try:
+                gen = generations.get(owner_worker_id(storage))
+            except Exception as exc:  # noqa: BLE001
+                log.warning(
+                    "feeder submit: generation read failed for worker %s: %s",
+                    owner_worker_id(storage),
+                    exc,
+                )
+                gen = None
         # Full provenance (series_id carried on the job) so completion_watcher
         # fires Bazarr's scan-disk task the moment subgen finishes (#66/#116 s6).
         app_.state.provenance.record(
@@ -626,6 +655,8 @@ async def lifespan(app_: FastAPI):
             series_id=job.series_id,
             sonarr_episode_id=job.sonarr_episode_id,
             radarr_movie_id=job.radarr_movie_id,  # #368: movie upload provenance
+            worker_id=storage,
+            submitted_generation=gen,
         )
 
     app_.state.queue_feeder = PendingQueueFeeder(

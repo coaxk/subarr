@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from .data_persistence import apply_journal_mode
+from .subgen_workers import owner_worker_id
 
 SCAN_STATUS_PENDING = "pending"
 SCAN_STATUS_RUNNING = "running"
@@ -210,6 +211,7 @@ class ScanStore:
         cutoff_epoch: float,
         completed_paths: set[str] | None = None,
         live_basenames: set[str] | None = None,
+        only_worker: str | None = None,
     ) -> int:
         """#229 reconciliation: walk all scans created before cutoff_epoch,
         find PathResult rows with status=PATH_STATUS_OK that aren't in the
@@ -220,6 +222,8 @@ class ScanStore:
         Called from the SubgenWatchdog on_restart hook in app lifespan.
         completed_paths is provenance.recent_completed_paths() so we don't
         orphan items subgen actually finished before the restart.
+        only_worker (owner form, e.g. "primary") restricts the walk to results
+        owned by that worker; None considers every result (#674).
         """
         completed = completed_paths or set()
         # Basenames of items still sitting in subgen's live queue. A real
@@ -240,6 +244,7 @@ class ScanStore:
                 for r in results:
                     if (
                         r.status == PATH_STATUS_OK
+                        and (only_worker is None or owner_worker_id(r.worker_id) == only_worker)
                         and r.path not in completed
                         and os.path.basename(r.path) not in live
                     ):
