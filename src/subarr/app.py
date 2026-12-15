@@ -109,7 +109,7 @@ from .routers import (
     vad as r_vad,
 )
 from . import arena_explain as _arena_explain
-from . import subgen_handoff, worker_restart
+from . import subgen_handoff, subgen_worker_control, worker_restart
 from .arena import AsrRunner
 from .arena_service import ArenaService
 from .arena_store import ArenaStore
@@ -592,6 +592,28 @@ async def lifespan(app_: FastAPI):
         generations=app_.state.subgen_generations,
     )
 
+    async def _rebuild_subgen_pool() -> None:
+        old = app_.state.subgen
+        app_.state.subgen = SubgenPool(
+            app_.state.subgen_workers.workers,
+            health=app_.state.worker_health,
+            generations=app_.state.subgen_generations,
+            client_factory=make_client_factory(SubgenClient),
+        )
+        try:
+            await old.aclose()
+        except Exception as exc:  # noqa: BLE001 — closing the old pool is best-effort
+            log.warning("closing old subgen pool failed: %s", exc)
+
+    app_.state.worker_control = subgen_worker_control.WorkerControl(
+        registry=app_.state.subgen_workers,
+        pool_provider=lambda: app_.state.subgen,
+        pending=app_.state.pending_queue,
+        coordinator=app_.state.handoff_coordinator,
+        on_pool_change=_rebuild_subgen_pool,
+        probe_now=lambda wid: app_.state.subgen_watchdog.probe_worker_now(wid),
+    )
+
     async def _feeder_submit(job) -> None:
         # #573/#570: decide the language here, at submit, for every producer.
         # The scheduler, backfill and folder scans enqueue without one, so their
@@ -709,6 +731,7 @@ async def lifespan(app_: FastAPI):
         adopt_recorder=_feeder_adopt,
         generations=getattr(app_.state, "subgen_generations", None),
         handoff_coordinator=app_.state.handoff_coordinator,
+        worker_control=app_.state.worker_control,
     )
     app_.state.queue_feeder._health = app_.state.task_health  # #157 supervision
     app_.state.queue_feeder.start()

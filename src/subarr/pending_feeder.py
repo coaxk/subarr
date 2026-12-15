@@ -115,6 +115,7 @@ class PendingQueueFeeder:
         adopt_recorder: Callable[[PendingJob, str], None] | None = None,
         generations: GenerationStore | None = None,
         handoff_coordinator=None,
+        worker_control=None,
     ):
         self._store = store
         self._subgen_provider = subgen_provider
@@ -128,6 +129,7 @@ class PendingQueueFeeder:
         self._adopt_recorder = adopt_recorder
         self._generations = generations
         self._handoff_coordinator = handoff_coordinator
+        self._worker_control = worker_control
         self._task: asyncio.Task | None = None
         self._stop = asyncio.Event()
         # #169: set by kick() to wake the loop for an immediate tick (a manual
@@ -483,6 +485,15 @@ class PendingQueueFeeder:
                 except Exception as exc:  # noqa: BLE001 — one worker must not stop the tick
                     log.warning("queue-feeder: orphan sweep failed for worker %s: %s", w, exc)
                     continue
+
+        if multi and self._worker_control is not None:
+            try:
+                changed = await self._worker_control.drain_tick(readable)
+            except Exception as exc:  # noqa: BLE001 — drain must not stop the tick
+                log.warning("queue feeder: drain tick failed: %s", exc)
+            else:
+                if changed is True:
+                    return 0
 
         now = time.monotonic()
         # Release in-flight reservations that have surfaced in their worker's
