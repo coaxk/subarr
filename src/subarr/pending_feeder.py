@@ -23,12 +23,18 @@ Supervised via #157: the loop reports per-tick success/failure to task_health
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
 import time
+from collections.abc import Callable
+from typing import Any
 
-from .paths import canonical_to_subgen_batch
-from .pending_queue import PendingQueueStore, STATUS_ERROR
+from . import paths
+from .pending_queue import STATUS_ERROR, STATUS_PENDING, PendingJob, PendingQueueStore
+from .subgen_capacity import subgen_capacity_free
 from .subgen_client import SubgenUnavailable
+from .subgen_generations import GenerationStore
+from .subgen_workers import owner_worker_id, storage_worker_id
 
 log = logging.getLogger(__name__)
 
@@ -71,6 +77,22 @@ def _processing_count(q: dict) -> int:
     return p if isinstance(p, int) else len(q.get("processing") or [])
 
 
+def _is_pool_aware(subgen: Any) -> bool:
+    """#674 D11: a pool-aware subgen exposes queue_all() and workers."""
+    return hasattr(subgen, "queue_all") and hasattr(subgen, "workers")
+
+
+def _to_subgen_path(canonical: str, worker: Any) -> str:
+    """Translate a canonical path into a worker's subgen space.
+
+    A non-pool-aware object has no Worker (worker None) and uses the legacy
+    one-argument mapping.
+    """
+    if worker is None:
+        return paths.canonical_to_subgen_batch(canonical)
+    return paths.canonical_to_subgen_batch(canonical, worker)
+
+
 class PendingQueueFeeder:
     def __init__(
         self,
@@ -83,6 +105,9 @@ class PendingQueueFeeder:
         caps_provider=lambda: None,
         arena_inflight_provider=lambda: 0,
         interval_s: float = FEEDER_INTERVAL_S,
+        worker_caps_provider: Callable[[str], Any] | None = None,
+        adopt_recorder: Callable[[PendingJob, str], None] | None = None,
+        generations: GenerationStore | None = None,
     ):
         self._store = store
         self._subgen_provider = subgen_provider
@@ -92,16 +117,20 @@ class PendingQueueFeeder:
         self._caps = caps_provider
         self._arena_inflight = arena_inflight_provider
         self._interval_s = interval_s
+        self._worker_caps_provider = worker_caps_provider
+        self._adopt_recorder = adopt_recorder
+        self._generations = generations
         self._task: asyncio.Task | None = None
         self._stop = asyncio.Event()
         # #169: set by kick() to wake the loop for an immediate tick (a manual
         # submit / requeue just enqueued) instead of waiting out interval_s.
         self._wake = asyncio.Event()
         self._health = None  # set by app lifespan (#157)
-        # subgen-space paths submitted but not yet surfaced in subgen's /queue,
-        # → monotonic submit time. Counted toward effective depth so we don't
-        # re-fill a slot subgen hasn't reported yet (the over-feed race).
-        self._inflight: dict[str, float] = {}
+        # #674: subgen-space paths submitted but not yet surfaced in that
+        # worker's /queue, keyed (owner worker id, subgen-space path) ->
+        # monotonic submit time. Counted toward that worker's effective depth so
+        # we don't re-fill a slot subgen hasn't reported yet.
+        self._inflight: dict[tuple[str, str], float] = {}
 
     @property
     def _subgen(self):
@@ -158,7 +187,7 @@ class PendingQueueFeeder:
                 pass
         log.info("queue feeder stopped")
 
-    def release_inflight(self, canonical_path: str) -> None:
+    def release_inflight(self, canonical_path: str, worker_id: str | None = None) -> None:
         """[#468] Drop a path's depth reservation immediately.
 
         This is the half that actually recovers the GPU. Removing the pending
@@ -166,8 +195,50 @@ class PendingQueueFeeder:
         subgen's queue or INFLIGHT_GRACE_S (30s) expires, and a SKIPPED file
         never surfaces, so without this the feeder still cannot refill the slot
         for the full grace window.
+
+        #674: reservations are keyed (owner worker, subgen path). No worker_id
+        releases the canonical on EVERY worker using each worker's own path
+        mapping; a worker that does not mount its library simply has nothing to
+        release there. A worker_id (owner form) releases only that worker.
         """
-        self._inflight.pop(canonical_to_subgen_batch(canonical_path), None)
+        provider = getattr(self, "_subgen_provider", None)
+        subgen = None
+        if provider is not None:
+            try:
+                subgen = provider()
+            except Exception:  # noqa: BLE001 — best-effort cleanup
+                subgen = None
+        pool_aware = subgen is not None and _is_pool_aware(subgen)
+        workers = list(subgen.workers) if pool_aware else []
+
+        if worker_id is not None:
+            worker = next((w for w in workers if w.id == worker_id), None)
+            try:
+                sg = _to_subgen_path(canonical_path, worker)
+            except paths.PathOutsideRootError:
+                return
+            self._inflight.pop((worker_id, sg), None)
+            return
+
+        targets = [(w.id, w) for w in workers] if workers else [("primary", None)]
+        for wid, worker in targets:
+            try:
+                sg = _to_subgen_path(canonical_path, worker)
+            except paths.PathOutsideRootError:
+                continue
+            self._inflight.pop((wid, sg), None)
+            # Legacy pre-#674 flat subgen-path keys (tests construct these).
+            self._inflight.pop(sg, None)
+
+    def _generation(self, worker_id: str) -> int | None:
+        """#674: the worker's generation, or None if no store / read fails."""
+        if self._generations is None:
+            return None
+        try:
+            return self._generations.get(worker_id)
+        except Exception as exc:  # noqa: BLE001 — generation reads are best-effort
+            log.warning("queue feeder: generation read failed for worker %s: %s", worker_id, exc)
+            return None
 
     # ── one tick (public for tests) ─────────────────────────────────
 
@@ -184,74 +255,233 @@ class PendingQueueFeeder:
         subgen = self._subgen
         if subgen is None:
             return 0
-        try:
-            q = await subgen.queue()
-        except (SubgenUnavailable, Exception) as e:  # noqa: BLE001
-            # subgen down / queue unreadable → soft skip; the feeder loop itself
-            # is healthy. Try again next tick.
-            log.debug("queue feeder: subgen queue unreadable, skipping tick: %s", e)
+
+        pool_aware = _is_pool_aware(subgen)
+        multi = bool(subgen.multi()) if pool_aware else False
+
+        if pool_aware:
+            try:
+                results = await subgen.queue_all(skip_unreachable=multi)
+            except Exception as e:  # noqa: BLE001 — subgen down → soft skip
+                log.debug("queue feeder: subgen queue unreadable, skipping tick: %s", e)
+                return 0
+            readable: dict[str, dict] = {}
+            for entry in results:
+                if entry.error is None and isinstance(entry.queue, dict):
+                    readable[entry.worker_id] = entry.queue
+        else:
+            try:
+                q = await subgen.queue()
+            except (SubgenUnavailable, Exception) as e:  # noqa: BLE001
+                # subgen down / queue unreadable → soft skip; the feeder loop
+                # itself is healthy. Try again next tick.
+                log.debug("queue feeder: subgen queue unreadable, skipping tick: %s", e)
+                return 0
+            readable = {"primary": q}
+
+        if not readable:
             return 0
 
-        subgen_paths = _subgen_paths(q)
+        # #674: one feeder-ordered snapshot (priority DESC, position ASC,
+        # created_at ASC) walked once, so a tick always terminates. Each row is
+        # re-read before it is acted on (see below).
+        jobs = self._store.list(status=STATUS_PENDING)
+
+        if pool_aware:
+            worker_by_id: dict[str, Any] = {w.id: w for w in subgen.workers}
+        else:
+            worker_by_id = {"primary": None}
+
+        one_worker = not multi
+        paths_by_worker = {w: _subgen_paths(q) for w, q in readable.items()}
 
         # #336: every tick, RESOLVE (drop) SUBMITTED rows that subgen no longer
-        # has and that are past the surface grace. A submitted job leaves subgen's
-        # queue when it's transcribed, SKIPPED (sub already exists / file gone), or
-        # lost on restart — in every case the scan already recorded the outcome, so
-        # the pending row has done its job and should be dropped. This replaces the
-        # old #287 boot-only RE-PEND, which flipped orphans back to PENDING and
-        # re-submitted already-done files forever — the zombie churn that piled up
-        # orphaned SUBMITTED rows and starved the feeder's effective depth. A
-        # genuinely-lost transcription re-surfaces as a coverage gap on the next walk.
-        n_resolved = self._store.resolve_orphaned_submitted(subgen_paths, older_than_s=ORPHAN_GRACE_S)
-        if n_resolved:
-            log.info("queue-feeder: resolved %d orphaned SUBMITTED job(s) subgen no longer has", n_resolved)
+        # has and that are past the surface grace. A submitted job leaves
+        # subgen's queue when it's transcribed, SKIPPED (sub already exists /
+        # file gone), or lost on restart — in every case the scan already
+        # recorded the outcome, so the pending row has done its job and should
+        # be dropped. With one worker (or a non-pool-aware object) this is
+        # exactly today's sweep and log line.
+        if one_worker:
+            only_worker = next(iter(readable))
+            n_resolved = self._store.resolve_orphaned_submitted(
+                paths_by_worker[only_worker], older_than_s=ORPHAN_GRACE_S
+            )
+            if n_resolved:
+                log.info(
+                    "queue-feeder: resolved %d orphaned SUBMITTED job(s) subgen no longer has",
+                    n_resolved,
+                )
+        else:
+            # #674: multi-worker orphan sweep is per worker and added later; a
+            # union sweep would drop rows owned by an unreadable worker.
+            pass
 
         now = time.monotonic()
-        # Release in-flight reservations that have surfaced in subgen's queue
-        # (handed off to _effective_depth) or aged past the grace window.
-        self._inflight = {
-            p: t for p, t in self._inflight.items() if p not in subgen_paths and (now - t) < INFLIGHT_GRACE_S
-        }
-        # Effective depth = subgen's reported depth PLUS our not-yet-surfaced
-        # submissions, so a tick landing in the /batch→/queue lag window doesn't
-        # re-fill a slot it already filled (the over-feed race).
-        effective = _effective_depth(q) + len(self._inflight)
+        # Release in-flight reservations that have surfaced in their worker's
+        # queue (handed off to _effective_depth) or aged past the grace window.
+        # A reservation for a worker whose queue was not readable this tick is
+        # kept unchanged; its age applies again when that worker is next read.
+        pruned: dict[tuple[str, str], float] = {}
+        for key, t in self._inflight.items():
+            if isinstance(key, tuple) and len(key) == 2:
+                w, p = key
+            else:
+                w, p = "primary", key  # legacy flat path-only reservation
+            if w not in readable:
+                pruned[(w, p)] = t
+                continue
+            if p in paths_by_worker[w]:
+                continue
+            if (now - t) >= INFLIGHT_GRACE_S:
+                continue
+            pruned[(w, p)] = t
+        self._inflight = pruned
+
+        reservations: dict[str, int] = {w: 0 for w in readable}
+        for w, _p in self._inflight:
+            if w in reservations:
+                reservations[w] += 1
+
+        base_depth = {w: _effective_depth(q) for w, q in readable.items()}
+        base_processing = {w: _processing_count(q) for w, q in readable.items()}
+        effective = {w: base_depth[w] + reservations[w] for w in readable}
         target = max(0, int(self._target_depth()))
+
+        n_by_worker: dict[str, int | None] = {}
+        if one_worker:
+            only_worker = next(iter(readable))
+            caps = self._caps()
+            n_by_worker[only_worker] = getattr(caps, "concurrent_transcriptions", None) if caps else None
+        else:
+            for w in readable:
+                if self._worker_caps_provider is not None:
+                    caps_w = self._worker_caps_provider(w)
+                elif pool_aware:
+                    caps_w = subgen.caps(w)
+                else:
+                    caps_w = None
+                n_by_worker[w] = getattr(caps_w, "concurrent_transcriptions", None) if caps_w else None
+
+        if one_worker:
+            arena_worker_id: str | None = next(iter(readable))
+        elif pool_aware:
+            eligible = subgen.eligible_workers()
+            arena_worker_id = eligible[0].id if eligible else None
+        else:
+            arena_worker_id = None
+        arena_total = self._arena_inflight() if arena_worker_id is not None else 0
+        arena_by_worker = {w: (arena_total if w == arena_worker_id else 0) for w in readable}
+
+        def has_room(w: str) -> bool:
+            return effective[w] < target and subgen_capacity_free(
+                processing_count=base_processing[w] + reservations[w],
+                arena_in_flight=arena_by_worker[w],
+                n=n_by_worker[w],
+            )
+
+        def eligible_single(worker: Any, job: PendingJob) -> bool:
+            return (
+                worker is not None
+                and worker.id in readable
+                and worker.state == "active"
+                and paths.worker_mounts(worker, job.canonical_path)
+                and (not multi or subgen.health.is_eligible(worker.id))
+            )
+
+        def unassigned_candidates(job: PendingJob) -> list[str]:
+            if one_worker:
+                only = next(iter(readable))
+                worker = worker_by_id.get(only)
+                return [only] if eligible_single(worker, job) else []
+            return [w.id for w in subgen.eligible_workers(job.canonical_path) if w.id in readable]
+
+        def candidate_ids(job: PendingJob) -> list[str]:
+            if not pool_aware:
+                return ["primary"]
+            if job.worker_id is not None:
+                held_owner = owner_worker_id(job.worker_id)
+                if held_owner not in worker_by_id:
+                    # Held for a removed worker: treat as unassigned without
+                    # rewriting the row just because the worker is gone.
+                    return unassigned_candidates(job)
+                worker = worker_by_id[held_owner]
+                return [held_owner] if eligible_single(worker, job) else []
+            return unassigned_candidates(job)
+
         submitted = 0
-
-        from .subgen_capacity import subgen_capacity_free
-
-        caps = self._caps()
-        n = getattr(caps, "concurrent_transcriptions", None) if caps else None
-
-        while effective < target and subgen_capacity_free(
-            processing_count=_processing_count(q) + len(self._inflight),
-            arena_in_flight=self._arena_inflight(),
-            n=n,
-        ):
-            jobs = self._store.next_pending(1)
-            if not jobs:
+        for job in jobs:
+            if not any(has_room(w) for w in readable):
                 break
-            job = jobs[0]
-            sg_path = canonical_to_subgen_batch(job.canonical_path)
-            # Already in subgen's queue (a foreign producer, or a prior tick) —
-            # adopt as submitted instead of double-queueing.
-            if sg_path in subgen_paths:
-                self._store.mark_submitted(job.id)
-                self._inflight.pop(sg_path, None)
-                subgen_paths.discard(sg_path)
-                effective += 1
+            # The walk awaits each submit, so a row may have been removed,
+            # submitted or re-held since the snapshot: act only on its current
+            # state, as today's per-job next_pending() read did.
+            current = self._store.get(job.id)
+            if current is None or current.status != STATUS_PENDING:
+                continue
+            job = current
+            candidates = candidate_ids(job)
+            if not candidates:
+                continue
+            chosen_id = candidates[0]
+            if not has_room(chosen_id):
+                # Phase 1: no spill to another worker.
+                continue
+
+            # Adopt: the job is already in some readable worker's queue. The
+            # listing worker wins even when it is not the chosen one.
+            adopted = False
+            for r in readable:
+                worker_r = worker_by_id.get(r)
+                try:
+                    sg = _to_subgen_path(job.canonical_path, worker_r)
+                except paths.PathOutsideRootError:
+                    continue  # worker cannot mount/list this path
+                if sg not in paths_by_worker[r]:
+                    continue
+                self._store.mark_submitted(
+                    job.id,
+                    worker_id=storage_worker_id(r),
+                    generation=self._generation(r),
+                )
+                if self._inflight.pop((r, sg), None) is not None and reservations[r] > 0:
+                    reservations[r] -= 1
+                paths_by_worker[r].discard(sg)
+                effective[r] += 1
+                if self._adopt_recorder is not None:
+                    try:
+                        self._adopt_recorder(job, r)
+                    except Exception as exc:  # noqa: BLE001 — adopt must not break tick
+                        log.debug(
+                            "queue feeder: adopt recorder failed for %s on %s: %s",
+                            job.canonical_path,
+                            r,
+                            exc,
+                        )
                 submitted += 1
+                adopted = True
+                break
+            if adopted:
+                continue
+
+            chosen_worker = worker_by_id.get(chosen_id)
+            try:
+                sg_chosen = _to_subgen_path(job.canonical_path, chosen_worker)
+            except paths.PathOutsideRootError:
                 continue
             try:
-                await self._submit_job(job)
+                await self._submit_job(dataclasses.replace(job, worker_id=storage_worker_id(chosen_id)))
             except Exception as e:  # noqa: BLE001 — one bad job mustn't stall the queue
                 log.warning("queue feeder: submit failed for %s: %s", job.canonical_path, e)
                 self._store.set_status(job.id, STATUS_ERROR, error=str(e)[:500])
                 continue  # don't consume a depth slot; move to the next job
-            self._store.mark_submitted(job.id)
-            self._inflight[sg_path] = now  # reserve the slot until subgen surfaces it
-            effective += 1
+            self._store.mark_submitted(
+                job.id,
+                worker_id=storage_worker_id(chosen_id),
+                generation=self._generation(chosen_id),
+            )
+            self._inflight[(chosen_id, sg_chosen)] = now  # reserve the slot
+            reservations[chosen_id] += 1
+            effective[chosen_id] += 1
             submitted += 1
         return submitted

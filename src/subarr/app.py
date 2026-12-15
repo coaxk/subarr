@@ -659,6 +659,32 @@ async def lifespan(app_: FastAPI):
             submitted_generation=gen,
         )
 
+    def _feeder_adopt(job, worker_id) -> None:
+        # #674: adopting a job already in a worker's queue always writes a
+        # ledger row (today's adopt branch wrote none). worker_id is the
+        # owner form; D1 converts it to the storage form.
+        generations = getattr(app_.state, "subgen_generations", None)
+        gen = None
+        if generations is not None:
+            try:
+                gen = generations.get(owner_worker_id(worker_id))
+            except Exception as exc:  # noqa: BLE001 — generation reads are best-effort
+                log.warning(
+                    "feeder adopt: generation read failed for worker %s: %s",
+                    owner_worker_id(worker_id),
+                    exc,
+                )
+        app_.state.provenance.record(
+            canonical_path=job.canonical_path,
+            scan_id=None,
+            source=SOURCE_SUBGENSCAN,
+            series_id=job.series_id,
+            sonarr_episode_id=job.sonarr_episode_id,
+            radarr_movie_id=job.radarr_movie_id,
+            worker_id=storage_worker_id(worker_id),
+            submitted_generation=gen,
+        )
+
     app_.state.queue_feeder = PendingQueueFeeder(
         store=app_.state.pending_queue,
         subgen_provider=lambda: app_.state.subgen,
@@ -667,6 +693,9 @@ async def lifespan(app_: FastAPI):
         paused_provider=lambda: app_.state.schedule.get_rules().queue_paused,
         caps_provider=lambda: getattr(app_.state, "subgen_caps", None),
         arena_inflight_provider=lambda: app_.state.arena.inflight_count(),
+        worker_caps_provider=lambda wid: app_.state.subgen.caps(wid),
+        adopt_recorder=_feeder_adopt,
+        generations=getattr(app_.state, "subgen_generations", None),
     )
     app_.state.queue_feeder._health = app_.state.task_health  # #157 supervision
     app_.state.queue_feeder.start()
