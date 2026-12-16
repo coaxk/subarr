@@ -42,6 +42,7 @@ PATH_STATUS_ERROR = "error"
 # completion_watcher stops waiting on them.
 PATH_STATUS_ORPHANED = "orphaned"
 PATH_STATUS_HANDED_OFF = "handed_off"
+ORPHANED_RESTART_ERROR = "subgen restarted before transcription completed — click ↻ requeue to retry"
 
 
 @dataclass
@@ -249,7 +250,7 @@ class ScanStore:
                         and os.path.basename(r.path) not in live
                     ):
                         r.status = PATH_STATUS_ORPHANED
-                        r.error = "subgen restarted before transcription completed — click ↻ requeue to retry"
+                        r.error = ORPHANED_RESTART_ERROR
                         changed = True
                         n_reclassified += 1
                 if changed:

@@ -488,7 +488,14 @@ class PendingQueueFeeder:
                                     exc,
                                 )
                                 continue
-                            if decision == subgen_handoff.LOST and self._store.remove_submitted(
+                            if decision == subgen_handoff.FINISHED:
+                                if self._store.remove_submitted(job.id, owner=w):
+                                    log.info(
+                                        "queue-feeder: job %s finished on worker %s (subtitle on disk), row dropped",
+                                        job.id,
+                                        w,
+                                    )
+                            elif decision == subgen_handoff.LOST and self._store.remove_submitted(
                                 job.id, owner=w
                             ):
                                 log.info(

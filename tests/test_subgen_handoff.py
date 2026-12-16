@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import dataclasses
 import json
-import logging
 import sqlite3
 from pathlib import Path
 
@@ -552,7 +551,7 @@ async def test_resolve_loss_uses_registry_state_and_policy(db, pq):
 
 @pytest.mark.asyncio
 async def test_resolve_loss_returns_lost_when_row_already_moved(db, pq):
-    job = _submit(pq, "TV/Show/ep.mkv", worker="w2", generation=5)
+    job = _submit(pq, "TV/Show/moved.mkv", worker="w2", generation=5)
     assert subgen_handoff.apply_handoff(db, job.id, "w2") is True
     after_first = pq.get(job.id)
 
@@ -564,8 +563,8 @@ async def test_resolve_loss_returns_lost_when_row_already_moved(db, pq):
 
 
 @pytest.mark.asyncio
-async def test_resolve_loss_returns_lost_on_apply_error(db, pq, monkeypatch, caplog):
-    job = _submit(pq, "TV/Show/ep.mkv", worker="w2", generation=5)
+async def test_resolve_loss_raises_on_apply_error(db, pq, monkeypatch):
+    job = _submit(pq, "TV/Show/raise-error.mkv", worker="w2", generation=5)
     before = pq.get(job.id)
 
     def boom(*args, **kwargs):
@@ -574,17 +573,15 @@ async def test_resolve_loss_returns_lost_on_apply_error(db, pq, monkeypatch, cap
     monkeypatch.setattr(subgen_handoff, "apply_handoff", boom)
     coord = _coordinator(db, pq, workers=[_worker("w2", state="active", offline_policy="hand_off")])
 
-    with caplog.at_level(logging.WARNING):
-        assert await coord.resolve_loss(job) == "lost"
+    with pytest.raises(RuntimeError):
+        await coord.resolve_loss(job)
 
     assert pq.get(job.id) == before
-    assert job.id in caplog.text
-    assert any(r.levelno == logging.WARNING and job.id in r.getMessage() for r in caplog.records)
 
 
 @pytest.mark.asyncio
 async def test_worker_gone_moves_every_submitted_job_once(subarr_env, db, pq):
-    plain = _submit(pq, "TV/Show/ep.mkv", worker="w2", generation=5)
+    plain = _submit(pq, "TV/Show/plain-gone.mkv", worker="w2", generation=5)
     counted = _submit(pq, "TV/Show/ep2.mkv", worker="w2", generation=5)
     _exec(db, "UPDATE pending_queue SET handoff_count = 1 WHERE id = ?", (counted.id,))
     folder = pq.enqueue("TV/Show")
@@ -601,10 +598,7 @@ async def test_worker_gone_moves_every_submitted_job_once(subarr_env, db, pq):
     assert moved.handed_off_from == "w2"
     assert moved.submitted_generation is None
 
-    still = pq.get(counted.id)
-    assert still.status == pending_queue.STATUS_SUBMITTED
-    assert still.worker_id == "w2"
-    assert still.handoff_count == 1
+    assert pq.get(counted.id) is None
 
     assert pq.get(folder.id).status == pending_queue.STATUS_SUBMITTED
     assert pq.get(folder.id).worker_id == "w2"
@@ -617,7 +611,7 @@ async def test_worker_gone_moves_every_submitted_job_once(subarr_env, db, pq):
     assert untouched.handed_off_from is None
 
     assert await coord.worker_gone("w2") == 0
-    assert pq.get(counted.id).status == pending_queue.STATUS_SUBMITTED
+    assert pq.get(counted.id) is None
     assert pq.get(folder.id).status == pending_queue.STATUS_SUBMITTED
 
 
@@ -662,7 +656,7 @@ async def test_resolve_loss_returns_lost_for_second_loss(db, pq):
     _exec(db, "UPDATE pending_queue SET handoff_count = 1 WHERE id = ?", (job.id,))
     coord = _coordinator(db, pq, workers=[_worker("w2")])
     assert await coord.resolve_loss(pq.get(job.id)) == "lost"
-    assert pq.get(job.id).status == pending_queue.STATUS_SUBMITTED
+    assert pq.get(job.id) is None
 
 
 @pytest.mark.asyncio

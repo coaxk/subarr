@@ -87,6 +87,7 @@ async def reconcile_worker_restart(
             if w.id == worker_id:
                 worker = w
                 break
+        completed_paths = set(completed)
         if worker is not None and coordinator is not None:
             for job in pending.submitted_for_worker(worker_id):
                 try:
@@ -104,13 +105,17 @@ async def reconcile_worker_restart(
                         worker_id,
                         exc,
                     )
+                    completed_paths.add(job.canonical_path)
                     continue
-                if decision == subgen_handoff.LOST:
+                if decision == subgen_handoff.FINISHED:
+                    pending.remove_submitted(job.id, owner=worker_id)
+                    completed_paths.add(job.canonical_path)
+                elif decision == subgen_handoff.LOST:
                     pending.remove_submitted(job.id, owner=worker_id)
 
         n = scans.mark_orphaned_before(
             detected_at,
-            completed_paths=completed,
+            completed_paths=completed_paths,
             live_basenames=live_basenames,
             only_worker=worker_id,
         )
