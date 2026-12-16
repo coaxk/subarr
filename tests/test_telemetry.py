@@ -380,6 +380,7 @@ _EXPECTED_PAYLOAD_KEYS: frozenset[str] = frozenset(
         # #480 privacy review: a bool saying whether the onboarding page was
         # ever rendered. No timestamp, no path, no identity.
         "onboarding_ui_seen",
+        "subgen_worker_count",
     }
 )
 

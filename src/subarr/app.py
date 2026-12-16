@@ -104,6 +104,7 @@ from .routers import (
     schedule as r_schedule,
     sidecar as r_sidecar,
     subgen_setup as r_subgen_setup,
+    subgen_workers as r_subgen_workers,
     telemetry as r_telemetry,
     updates as r_updates,
     vad as r_vad,
@@ -1398,6 +1399,7 @@ app.include_router(r_forced_segment.router)
 app.include_router(r_per_file_task.router)
 app.include_router(r_aftercare.router)
 app.include_router(r_subgen_setup.router)
+app.include_router(r_subgen_workers.router)
 
 
 @app.get("/api/health")
@@ -1433,6 +1435,7 @@ def health_tasks() -> dict:
         ],
         "any_unhealthy": any(t.is_unhealthy for t in states),
         "unhealthy_count": sum(1 for t in states if t.is_unhealthy),
+        "subgen_worker_warnings": r_subgen_workers.worker_warnings(app.state),
         "version": __version__,  # for the "Report a problem" prefill
     }
 

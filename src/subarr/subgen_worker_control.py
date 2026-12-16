@@ -284,21 +284,77 @@ class WorkerControl:
 
     async def remove(self, worker_id: str) -> str:
         async with self._lock:
-            if worker_id == subgen_workers.PRIMARY_ID:
-                raise subgen_workers.WorkerConfigError("the primary worker cannot be removed")
-            worker = self._registry.get(worker_id)
-            if worker.state != "disabled":
-                self._guard_last_enabled(worker_id)
-            submitted = self._pending.submitted_for_worker(worker_id)
-            held = self._pending.held_for(worker_id)
-            if submitted or held:
-                if worker.state == "draining":
-                    if not worker.remove_when_drained:
-                        await self._save(dataclasses.replace(worker, remove_when_drained=True))
-                    return "draining"
-                await self._save(dataclasses.replace(worker, state="draining", remove_when_drained=True))
+            return await self._remove_locked(worker_id)
+
+    async def _remove_locked(self, worker_id: str) -> str:
+        if worker_id == subgen_workers.PRIMARY_ID:
+            raise subgen_workers.WorkerConfigError("the primary worker cannot be removed")
+        worker = self._registry.get(worker_id)
+        if worker.state != "disabled":
+            self._guard_last_enabled(worker_id)
+        submitted = self._pending.submitted_for_worker(worker_id)
+        held = self._pending.held_for(worker_id)
+        if submitted or held:
+            if worker.state == "draining":
+                if not worker.remove_when_drained:
+                    await self._save(dataclasses.replace(worker, remove_when_drained=True))
                 return "draining"
-            await self._delete(worker_id)
-            self._forget_generation(worker_id)
-            self._pool_provider().health.drop(worker_id)
-            return "removed"
+            await self._save(dataclasses.replace(worker, state="draining", remove_when_drained=True))
+            return "draining"
+        await self._delete(worker_id)
+        self._forget_generation(worker_id)
+        self._pool_provider().health.drop(worker_id)
+        return "removed"
+
+    async def replace_list(self, workers, *, probe_ids=()) -> dict[str, str]:
+        """Replace the worker list preserving order, then remove omitted workers.
+
+        ``workers`` is the new list in the order the user wants it; any
+        currently-registered worker absent from it is removed afterwards (which
+        may leave it draining when it still has jobs).  Holds the lock for the
+        whole operation so state changes cannot interleave with the swap.
+        """
+        async with self._lock:
+            # The caller built `workers` before awaiting its pre-save probes, so a
+            # drain tick, Stop now or state change may have landed since. State and
+            # remove_when_drained are not edited through this path: take them from
+            # the registry as it is now, and refuse a list naming a worker that has
+            # gone meanwhile (a finished drain) rather than bring it back. Only
+            # workers being probed (new or URL-changed) may be absent.
+            current = {w.id: w for w in self._registry.workers}
+            rebased = []
+            for w in workers:
+                now = current.get(w.id)
+                if now is None:
+                    if w.id not in probe_ids:
+                        raise subgen_workers.WorkerConfigError(
+                            f"worker {w.id!r} no longer exists; reload the worker list and try again"
+                        )
+                    rebased.append(w)
+                else:
+                    rebased.append(
+                        dataclasses.replace(w, state=now.state, remove_when_drained=now.remove_when_drained)
+                    )
+            workers = rebased
+            new_ids = {w.id for w in workers}
+            removed = [w for w in self._registry.workers if w.id not in new_ids]
+            if any(w.id == subgen_workers.PRIMARY_ID for w in removed):
+                raise subgen_workers.WorkerConfigError("the primary worker cannot be removed")
+            if any(w.state != "disabled" for w in removed) and not any(
+                w.state in ("active", "paused") for w in workers
+            ):
+                raise subgen_workers.WorkerConfigError("cannot remove the last enabled worker")
+
+            for worker_id in probe_ids:
+                self._pool_provider().health.drop(worker_id)
+
+            self._registry.replace(tuple(workers) + tuple(removed))
+            await self.on_pool_change()
+
+            result = {w.id: await self._remove_locked(w.id) for w in removed}
+
+            still_present = {w.id for w in self._registry.workers}
+            for worker_id in probe_ids:
+                if worker_id in still_present:
+                    await self._probe(worker_id)
+            return result

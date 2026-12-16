@@ -116,6 +116,8 @@ class TelemetryPayload:
     # "stopped at Welcome" from "never opened the UI". None = unknown (no
     # store), never a confident False.
     onboarding_ui_seen: bool | None = None
+    # #674 / #679: configured subgen workers (any state). None = unknown.
+    subgen_worker_count: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -141,6 +143,7 @@ class TelemetryPayload:
             "subgen_probe_failure": self.subgen_probe_failure,
             "subgen_target_is_default": self.subgen_target_is_default,
             "onboarding_ui_seen": self.onboarding_ui_seen,
+            "subgen_worker_count": self.subgen_worker_count,
         }
 
 
@@ -320,6 +323,7 @@ class TelemetryCollector:
             onboarding_step=stats.get("onboarding_step"),
             onboarding_complete=bool(stats.get("onboarding_complete")),
             onboarding_ui_seen=stats.get("onboarding_ui_seen"),
+            subgen_worker_count=stats.get("subgen_worker_count"),
         )
 
     async def send_now(self) -> tuple[bool, str | None]:
@@ -605,6 +609,11 @@ def make_default_stats_provider(app_state) -> Any:
         else:
             docker_tier = 1
 
+        try:
+            subgen_worker_count = len(app_state.subgen_workers.workers)
+        except Exception:  # noqa: BLE001 — a missing worker list must not break telemetry
+            subgen_worker_count = None
+
         return {
             "integrations": integrations,
             "library_bucket": bucket,
@@ -625,6 +634,7 @@ def make_default_stats_provider(app_state) -> Any:
             # down, which the single `unreachable` bucket could not. Sends
             # no URL, only the boolean.
             "subgen_target_is_default": subgen_url_is_default(settings.subgen_url),
+            "subgen_worker_count": subgen_worker_count,
         }
 
     return _provider

@@ -1419,6 +1419,20 @@ async def remove_pending(job_id: str, request: Request) -> dict:
     return {"deleted": True, "id": job_id}
 
 
+@router.post("/queue/pending/{job_id}/hand-off")
+async def hand_off_pending(job_id: str, request: Request) -> dict:
+    """#674 / #679: release a job held for a worker back to the unassigned pool.
+    The user chose it, so handoff_count is left unchanged (D4)."""
+    store = request.app.state.pending_queue
+    job = store.get(job_id)
+    if job is None:
+        raise HTTPException(404, detail=f"pending job {job_id!r} not found")
+    if job.status != STATUS_PENDING or job.worker_id is None:
+        raise HTTPException(409, detail="job is not held for a worker")
+    store.release_hold(job_id)
+    return store.get(job_id).to_dict()
+
+
 @router.post("/queue/backfill")
 async def backfill_library(request: Request) -> dict:
     """#116: load the whole verified-gap backlog into the pending queue as
