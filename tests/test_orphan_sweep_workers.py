@@ -776,7 +776,7 @@ async def test_single_mode_identity(subarr_env):
 
 
 @pytest.mark.asyncio
-async def test_multi_queue_read_failure_resolves_every_job(subarr_env, tmp_path):
+async def test_multi_queue_read_failure_defers_submitted_jobs(subarr_env, tmp_path):
     db, pending, scans, prov = _restart_env(tmp_path, "r24.db")
     pool = _pool(w2_state=_state(fail=True))
     coord = _coordinator(db, pending, pool)
@@ -799,8 +799,10 @@ async def test_multi_queue_read_failure_resolves_every_job(subarr_env, tmp_path)
     for job in (a, b):
         row = pending.get(job.id)
         assert row is not None
-        assert row.status == pending_queue.STATUS_PENDING
-        assert row.handed_off_from == "w2"
+        assert row.status == pending_queue.STATUS_SUBMITTED
+        assert row.worker_id == "w2"
+        assert row.handoff_count == 0
+        assert row.handed_off_from is None
     await pool.aclose()
 
 

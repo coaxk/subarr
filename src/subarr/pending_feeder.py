@@ -46,6 +46,7 @@ log = logging.getLogger(__name__)
 
 FEEDER_INTERVAL_S = 5.0
 DEFAULT_TARGET_DEPTH = 2
+FEED_PAGE_SIZE = 64
 # How long a just-submitted job reserves a depth slot while subgen hasn't yet
 # surfaced it in /queue. subgen's /batch is async (it scans the folder before
 # the job appears), so without this reservation the feeder re-fills the same
@@ -97,6 +98,16 @@ def _to_subgen_path(canonical: str, worker: Any) -> str:
     if worker is None:
         return paths.canonical_to_subgen_batch(canonical)
     return paths.canonical_to_subgen_batch(canonical, worker)
+
+
+def _iter_pending_pages(store: PendingQueueStore):
+    after = None
+    while True:
+        page = store.pending_page(after, FEED_PAGE_SIZE)
+        yield from page
+        if len(page) < FEED_PAGE_SIZE:
+            return
+        after = store.page_key(page[-1])
 
 
 class PendingQueueFeeder:
@@ -273,7 +284,7 @@ class PendingQueueFeeder:
             cancel W's stale copy once when W supports queue/cancel;
         (c) anything else -> leave alone.
         """
-        active = [row for row in self._store.list() if row.status in (STATUS_PENDING, STATUS_SUBMITTED)]
+        active = self._store.reconcile_candidates()
         handled: set[str] = set()
         for w in readable:
             worker = worker_by_id[w]
@@ -567,7 +578,7 @@ class PendingQueueFeeder:
         # #674: one feeder-ordered snapshot (priority DESC, position ASC,
         # created_at ASC) walked once, so a tick always terminates. Each row is
         # re-read before it is acted on (see below).
-        jobs = self._store.list(status=STATUS_PENDING)
+        jobs = _iter_pending_pages(self._store)
 
         reservations: dict[str, int] = {w: 0 for w in readable}
         for w, _p in self._inflight:

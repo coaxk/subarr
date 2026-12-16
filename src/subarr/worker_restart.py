@@ -46,46 +46,61 @@ async def reconcile_worker_restart(
             # status handed_off and so are not orphaned.
             completed = provenance.completed_paths_since(detected_at - 86400)
             listed: set[str] = set()
+            queue_read_ok = True
             try:
                 q = await subgen.queue(worker_id)
                 if isinstance(q, dict):
                     for t in (q.get("processing") or []) + (q.get("queued") or []):
                         if isinstance(t, dict) and t.get("path"):
                             listed.add(t["path"])
+                else:
+                    queue_read_ok = False
             except Exception as e:  # noqa: BLE001 — an unreadable restart is still evidence of loss
+                queue_read_ok = False
                 log.debug("orphan reconcile: subgen queue fetch failed for worker %s: %s", worker_id, e)
             live_basenames = {os.path.basename(p) for p in listed}
 
-            worker = None
-            for w in subgen.workers:
-                if w.id == worker_id:
-                    worker = w
-                    break
             completed_paths = set(completed)
-            if worker is not None and coordinator is not None:
-                for job in pending.submitted_for_worker(worker_id):
-                    try:
-                        mapped = paths.canonical_to_subgen_batch(job.canonical_path, worker)
-                    except ValueError:
-                        mapped = None
-                    if mapped is not None and mapped in listed:
-                        continue  # restart blip: the job is still listed
-                    try:
-                        decision = await coordinator.resolve_loss(job)
-                    except Exception as exc:  # noqa: BLE001 — one job must not stop reconcile
-                        log.warning(
-                            "restart reconcile: resolve_loss failed for job %s on worker %s: %s",
-                            job.id,
-                            worker_id,
-                            exc,
-                        )
-                        completed_paths.add(job.canonical_path)
-                        continue
-                    if decision == subgen_handoff.FINISHED:
-                        pending.remove_submitted(job.id, owner=worker_id)
-                        completed_paths.add(job.canonical_path)
-                    elif decision == subgen_handoff.LOST:
-                        pending.remove_submitted(job.id, owner=worker_id)
+            if not queue_read_ok:
+                submitted = pending.submitted_for_worker(worker_id)
+                for job in submitted:
+                    completed_paths.add(job.canonical_path)
+                log.warning(
+                    "subgen restart reconciliation for worker %s: queue unreadable, %d submitted "
+                    "job(s) left for the feeder",
+                    worker_id,
+                    len(submitted),
+                )
+            else:
+                worker = None
+                for w in subgen.workers:
+                    if w.id == worker_id:
+                        worker = w
+                        break
+                if worker is not None and coordinator is not None:
+                    for job in pending.submitted_for_worker(worker_id):
+                        try:
+                            mapped = paths.canonical_to_subgen_batch(job.canonical_path, worker)
+                        except ValueError:
+                            mapped = None
+                        if mapped is not None and mapped in listed:
+                            continue  # restart blip: the job is still listed
+                        try:
+                            decision = await coordinator.resolve_loss(job)
+                        except Exception as exc:  # noqa: BLE001 — one job must not stop reconcile
+                            log.warning(
+                                "restart reconcile: resolve_loss failed for job %s on worker %s: %s",
+                                job.id,
+                                worker_id,
+                                exc,
+                            )
+                            completed_paths.add(job.canonical_path)
+                            continue
+                        if decision == subgen_handoff.FINISHED:
+                            pending.remove_submitted(job.id, owner=worker_id)
+                            completed_paths.add(job.canonical_path)
+                        elif decision == subgen_handoff.LOST:
+                            pending.remove_submitted(job.id, owner=worker_id)
 
             n = scans.mark_orphaned_before(
                 detected_at,

@@ -136,6 +136,21 @@ _Q_GET = f"{_SELECT} WHERE id = ?"
 _Q_LIST_ALL = f"{_SELECT} ORDER BY priority DESC, position ASC, created_at ASC"
 _Q_LIST_STATUS = f"{_SELECT} WHERE status = ? ORDER BY priority DESC, position ASC, created_at ASC"
 _Q_NEXT = f"{_Q_LIST_STATUS} LIMIT ?"
+_Q_PAGE_FIRST = (
+    f"{_SELECT} WHERE status = ? ORDER BY priority DESC, position ASC, created_at ASC, id ASC LIMIT ?"
+)
+_Q_PAGE_AFTER = (
+    f"{_SELECT} WHERE status = ? AND ("
+    "priority < ? OR (priority = ? AND position > ?) OR "
+    "(priority = ? AND position = ? AND created_at > ?) OR "
+    "(priority = ? AND position = ? AND created_at = ? AND id > ?)"
+    ") ORDER BY priority DESC, position ASC, created_at ASC, id ASC LIMIT ?"
+)
+_Q_RECONCILE_CANDIDATES = (
+    f"{_SELECT} WHERE (status = ? AND (handed_off_from IS NOT NULL OR worker_id IS NOT NULL)) "
+    "OR (status = ? AND handed_off_from IS NOT NULL) "
+    "ORDER BY priority DESC, position ASC, created_at ASC"
+)
 _Q_BUCKET = f"{_SELECT} WHERE status = ? AND priority = ? AND id != ? ORDER BY position ASC, created_at ASC"
 _Q_MINMAX = (
     "SELECT MIN(position), MAX(position) FROM pending_queue WHERE status = ? AND priority = ? AND id != ?"
@@ -301,6 +316,51 @@ class PendingQueueStore:
             rows = self._conn.execute(
                 _Q_NEXT,
                 (STATUS_PENDING, max(1, limit)),
+            ).fetchall()
+        return [_row(r) for r in rows]
+
+    @staticmethod
+    def page_key(job: PendingJob) -> tuple:
+        return (job.priority, job.position, job.created_at, job.id)
+
+    def pending_page(self, after: tuple | None, limit: int) -> list[PendingJob]:
+        """One keyset page of PENDING rows in feeder order with id as the final
+        tiebreak, strictly after the `page_key` of the previous page's last row."""
+        limit = max(0, limit)
+        with self._lock:
+            if after is None:
+                rows = self._conn.execute(
+                    _Q_PAGE_FIRST,
+                    (STATUS_PENDING, limit),
+                ).fetchall()
+            else:
+                priority, position, created_at, job_id = after
+                rows = self._conn.execute(
+                    _Q_PAGE_AFTER,
+                    (
+                        STATUS_PENDING,
+                        priority,
+                        priority,
+                        position,
+                        priority,
+                        position,
+                        created_at,
+                        priority,
+                        position,
+                        created_at,
+                        job_id,
+                        limit,
+                    ),
+                ).fetchall()
+        return [_row(r) for r in rows]
+
+    def reconcile_candidates(self) -> list[PendingJob]:
+        """Rows using a worker field: pending rows held or handed off, and
+        submitted rows handed off from a worker, in list() order."""
+        with self._lock:
+            rows = self._conn.execute(
+                _Q_RECONCILE_CANDIDATES,
+                (STATUS_PENDING, STATUS_SUBMITTED),
             ).fetchall()
         return [_row(r) for r in rows]
 

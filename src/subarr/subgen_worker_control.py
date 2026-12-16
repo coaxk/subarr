@@ -133,6 +133,19 @@ class WorkerControl:
                     out.add(path)
         return out
 
+    async def _complete_drain_if_empty(self, worker) -> bool:
+        if self._pending.submitted_for_worker(worker.id) or self._pending.held_for(worker.id):
+            return False
+        if worker.remove_when_drained:
+            await self._delete(worker.id)
+            self._forget_generation(worker.id)
+            self._pool_provider().health.drop(worker.id)
+            log.info("worker %s drain complete: removed", worker.id)
+        else:
+            await self._save(dataclasses.replace(worker, state="disabled"))
+            log.info("worker %s drain complete: disabled", worker.id)
+        return True
+
     async def drain_tick(self, queues=None) -> bool:
         async with self._lock:
             changed = False
@@ -140,6 +153,8 @@ class WorkerControl:
             for worker in draining:
                 try:
                     pool = self._pool_provider()
+                    unreachable = False
+                    queue = None
                     if queues is None:
                         try:
                             queue = await pool.queue(worker_id=worker.id)
@@ -149,14 +164,33 @@ class WorkerControl:
                                 worker.id,
                                 exc,
                             )
-                            continue
+                            unreachable = True
+                        else:
+                            if not isinstance(queue, dict):
+                                unreachable = True
                     elif isinstance(queues, dict):
                         if worker.id not in queues:
-                            continue
-                        queue = queues[worker.id]
+                            unreachable = True
+                        else:
+                            queue = queues[worker.id]
+                            if not isinstance(queue, dict):
+                                unreachable = True
                     else:
-                        continue
-                    if not isinstance(queue, dict):
+                        unreachable = True
+
+                    if unreachable:
+                        released = 0
+                        for held in self._pending.held_for(worker.id):
+                            if self._pending.release_hold(held.id):
+                                released += 1
+                        if released:
+                            log.info(
+                                "drain: worker %s unreachable, released %d held job(s)",
+                                worker.id,
+                                released,
+                            )
+                        if await self._complete_drain_if_empty(worker):
+                            changed = True
                         continue
 
                     for held in self._pending.held_for(worker.id):
@@ -204,19 +238,8 @@ class WorkerControl:
                             )
                             continue
 
-                    if not self._pending.submitted_for_worker(worker.id) and not self._pending.held_for(
-                        worker.id
-                    ):
-                        if worker.remove_when_drained:
-                            await self._delete(worker.id)
-                            changed = True
-                            self._forget_generation(worker.id)
-                            self._pool_provider().health.drop(worker.id)
-                            log.info("worker %s drain complete: removed", worker.id)
-                        else:
-                            await self._save(dataclasses.replace(worker, state="disabled"))
-                            changed = True
-                            log.info("worker %s drain complete: disabled", worker.id)
+                    if await self._complete_drain_if_empty(worker):
+                        changed = True
                 except Exception as exc:  # noqa: BLE001 — one worker must not stop the tick
                     log.warning("drain tick: worker %s failed: %s", worker.id, exc)
                     continue
@@ -230,6 +253,28 @@ class WorkerControl:
             moved = 0
             for job in self._pending.submitted_for_worker(worker_id):
                 try:
+                    try:
+                        finished = await asyncio.to_thread(
+                            subgen_handoff.has_output_on_disk,
+                            job.canonical_path,
+                            job.submitted_at,
+                        )
+                    except Exception as exc:  # noqa: BLE001 — output check is best-effort
+                        log.debug(
+                            "stop now: output check failed for job %s on worker %s: %s",
+                            job.id,
+                            worker_id,
+                            exc,
+                        )
+                        finished = False
+                    if finished is True:
+                        self._pending.remove_submitted(job.id, owner=worker_id)
+                        log.info(
+                            "stop now: job %s on worker %s already finished (subtitle on disk), row dropped",
+                            job.id,
+                            worker_id,
+                        )
+                        continue
                     try:
                         if getattr(pool.caps(worker_id), "queue_cancel", False) is True:
                             try:

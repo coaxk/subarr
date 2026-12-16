@@ -11,13 +11,13 @@ from __future__ import annotations
 import time
 import uuid
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
 
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
 
 from .. import config, subgen_pool, subgen_workers
 from ..subgen_client import SubgenCapabilities, SubgenClient
+from ..subgen_workers import normalise_url
 from . import onboarding
 
 router = APIRouter(prefix="/api/subgen", tags=["subgen-workers"])
@@ -47,27 +47,6 @@ async def probe_url(url: str) -> SubgenCapabilities:
         return await client.probe_capabilities(timeout=subgen_pool.PROBE_TIMEOUT)
     finally:
         await client.aclose()
-
-
-def normalise_url(url: str) -> str:
-    """Canonical form for duplicate detection: lower-case scheme+host, drop the
-    scheme-default port, keep the path case-sensitively with trailing "/"
-    stripped, and discard query/fragment."""
-    parsed = urlsplit(url.strip())
-    scheme = parsed.scheme.lower()
-    host = (parsed.hostname or "").lower()
-    if ":" in host and not host.startswith("["):
-        host = f"[{host}]"
-    try:
-        port = parsed.port
-    except ValueError:
-        port = None
-    default_port = {"http": 80, "https": 443}.get(scheme)
-    netloc = host
-    if port is not None and port != default_port:
-        netloc = f"{host}:{port}"
-    path = parsed.path.rstrip("/")
-    return urlunsplit((scheme, netloc, path, "", ""))
 
 
 def wall_now() -> float:
