@@ -357,6 +357,18 @@ class PendingQueueFeeder:
                             exc,
                         )
 
+    def _any_draining(self) -> bool:
+        """#674: True when a multi-worker pool has a worker in state draining."""
+        subgen = self._subgen
+        if self._worker_control is None or subgen is None or not _is_pool_aware(subgen):
+            return False
+        try:
+            if not subgen.multi():
+                return False
+            return any(getattr(w, "state", None) == "draining" for w in subgen.workers)
+        except Exception:  # noqa: BLE001 — unknown means keep the tick (it reads the queue)
+            return True
+
     async def tick(self) -> int:
         """Submit pending jobs until subgen reaches target depth. Returns the
         number submitted this tick."""
@@ -365,7 +377,9 @@ class PendingQueueFeeder:
         # #698: with no pending or submitted row and no in-flight reservation, a queue
         # reading could change nothing, so do not ask subgen for one (it logs a line per
         # request).
-        if not self._store.has_active() and not self._inflight:
+        # #674: a draining worker still needs its drain tick, which reads the queue,
+        # even after its last job left the store through the watcher or a webhook.
+        if not self._store.has_active() and not self._inflight and not self._any_draining():
             return 0
         subgen = self._subgen
         if subgen is None:
