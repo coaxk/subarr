@@ -176,6 +176,11 @@ class PendingQueueFeeder:
         number submitted this tick."""
         if self._paused():
             return 0
+        # #698: with no pending or submitted row and no in-flight reservation, a queue
+        # reading could change nothing, so do not ask subgen for one (it logs a line per
+        # request).
+        if not self._store.has_active() and not self._inflight:
+            return 0
         subgen = self._subgen
         if subgen is None:
             return 0
