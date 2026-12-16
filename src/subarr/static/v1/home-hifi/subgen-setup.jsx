@@ -10,7 +10,21 @@ import { SectionCard } from './atoms.jsx';
 
 const { useState, useEffect, useCallback } = React;
 
-const MODELS = ['tiny', 'base', 'small', 'medium', 'large-v3'];
+export const FALLBACK_MODELS = ['tiny', 'base', 'small', 'medium', 'large-v3'];
+
+export function pickerModels(detect) {
+  const raw = detect && typeof detect === 'object' ? detect.runtime_models : null;
+  if (!Array.isArray(raw)) return [...FALLBACK_MODELS];
+  const out = [];
+  for (const entry of raw) {
+    if (typeof entry !== 'string') continue;
+    const name = entry.trim();
+    if (!name || name.includes('/') || /\s/.test(name)) continue;
+    if (out.includes(name)) continue;
+    out.push(name);
+  }
+  return out.length ? out : [...FALLBACK_MODELS];
+}
 
 const FIT_LABEL = {
   fits: 'fits comfortably',
@@ -172,6 +186,8 @@ export function SubgenSetupFlow({ onComplete }) {
   }
 
   const current = detect.subgen_current;
+  const models = pickerModels(detect);
+  const shown = model && !models.includes(model) ? [model, ...models] : models;
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16, maxWidth: 820 }}>
@@ -241,7 +257,7 @@ export function SubgenSetupFlow({ onComplete }) {
       {(gpu || model) && (
         <SectionCard label="Whisper model">
           <div>
-            {MODELS.map((m) => {
+            {shown.map((m) => {
               const selected = m === model;
               const fit = selected && plan && plan.model === m ? plan.fit : null;
               return (
@@ -255,7 +271,7 @@ export function SubgenSetupFlow({ onComplete }) {
                     background: selected ? 'rgba(139,92,246,0.08)' : 'transparent',
                   }}>
                   <span className="mono" style={{
-                    flex: 'none', width: 90,
+                    flex: 'none', minWidth: 90,
                     fontSize: 'var(--text-sm)',
                     color: selected ? 'var(--fg-0)' : 'var(--fg-1)',
                     fontWeight: selected ? 600 : 400,

@@ -75,6 +75,11 @@ class PendingJob:
     # finished .srt straight to the owning Bazarr (the movie analogue of
     # series_id + sonarr_episode_id). None for episodes / path-only jobs.
     radarr_movie_id: int | None = None
+    # #674 / #679
+    worker_id: str | None = None
+    handoff_count: int = 0
+    handed_off_from: str | None = None
+    submitted_generation: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -94,13 +99,18 @@ class PendingJob:
             "ignore_forced": self.ignore_forced,
             "bypass_skip": self.bypass_skip,
             "radarr_movie_id": self.radarr_movie_id,
+            "worker_id": self.worker_id,
+            "handoff_count": self.handoff_count,
+            "handed_off_from": self.handed_off_from,
+            "submitted_generation": self.submitted_generation,
         }
 
 
 _COLS = (
     "id, canonical_path, position, priority, status, "
     "audio_language_override, task, source, created_at, submitted_at, error, "
-    "series_id, sonarr_episode_id, ignore_forced, radarr_movie_id, bypass_skip"
+    "series_id, sonarr_episode_id, ignore_forced, radarr_movie_id, bypass_skip, "
+    "worker_id, handoff_count, handed_off_from, submitted_generation"
 )
 
 # Statements built ONCE as constants. The only interpolation is the static
@@ -150,6 +160,10 @@ def _row(r: tuple) -> PendingJob:
         ignore_forced=bool(r[13]),
         bypass_skip=bool(r[15]),
         radarr_movie_id=r[14],
+        worker_id=r[16],
+        handoff_count=r[17],
+        handed_off_from=r[18],
+        submitted_generation=r[19],
     )
 
 
@@ -244,6 +258,10 @@ class PendingQueueStore:
                     int(job.ignore_forced),
                     job.radarr_movie_id,
                     int(job.bypass_skip),
+                    job.worker_id,
+                    job.handoff_count,
+                    job.handed_off_from,
+                    job.submitted_generation,
                 ),
             )
             return job
@@ -326,8 +344,21 @@ class PendingQueueStore:
             )
             return cur.rowcount > 0
 
-    def mark_submitted(self, job_id: str) -> bool:
-        return self.set_status(job_id, STATUS_SUBMITTED, submitted_at=time.time())
+    def mark_submitted(
+        self,
+        job_id: str,
+        *,
+        worker_id: str | None = None,
+        generation: int | None = None,
+    ) -> bool:
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE pending_queue SET status = ?, error = ?, "
+                "submitted_at = COALESCE(?, submitted_at), "
+                "worker_id = ?, submitted_generation = ? WHERE id = ?",
+                (STATUS_SUBMITTED, None, time.time(), worker_id, generation, job_id),
+            )
+            return cur.rowcount > 0
 
     def remove(self, job_id: str) -> bool:
         with self._lock:

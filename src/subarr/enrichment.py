@@ -239,7 +239,7 @@ def parse_iso(raw: str) -> str | None:
 
 
 def _bare_token(text: str) -> str | None:
-    s = re.sub(r"<[^>]*>", "", text or "").strip()
+    s = re.sub(r"<[^<>]*>", "", text or "").strip()
     s = s.strip("'\"`")
     s = s.removesuffix(".")
     s = s.strip()

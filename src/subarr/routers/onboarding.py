@@ -1079,6 +1079,7 @@ async def _rebuild_runtime_clients(state, reprobe: bool = True) -> None:
     from ..coverage_engine import IntegrationBundle
     from ..subgen_client import SubgenClient
     from ..integrations.llm import build_llm_client
+    from ..subgen_pool import SubgenPool, make_client_factory
 
     old_integrations = getattr(state, "integrations", None)
     old_subgen = getattr(state, "subgen", None)
@@ -1086,7 +1087,17 @@ async def _rebuild_runtime_clients(state, reprobe: bool = True) -> None:
 
     # Construct fresh clients — they read the now-updated Settings.
     state.integrations = IntegrationBundle()
-    state.subgen = SubgenClient()
+    registry = getattr(state, "subgen_workers", None)
+    if registry is not None:
+        registry.reload()
+        state.subgen = SubgenPool(
+            registry.workers,
+            health=state.worker_health,
+            generations=getattr(state, "subgen_generations", None),
+            client_factory=make_client_factory(SubgenClient),
+        )
+    else:
+        state.subgen = SubgenClient()
     state.llm = build_llm_client()
 
     if reprobe:

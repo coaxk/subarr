@@ -10,9 +10,13 @@ from __future__ import annotations
 import logging
 import os
 from pathlib import Path, PurePosixPath
+from typing import TYPE_CHECKING
 
 from .config import settings
 from .libraries import Library
+
+if TYPE_CHECKING:
+    from .subgen_workers import Worker
 
 log = logging.getLogger(__name__)
 
@@ -37,6 +41,10 @@ UNSUPPORTED_EXTS = {".iso", ".img", ".nrg", ".mdf", ".bin"}
 
 class PathOutsideRootError(ValueError):
     """The requested path escapes media_root via .. or symlinks."""
+
+
+class WorkerNotMountedError(PathOutsideRootError):
+    """The worker has no mount path for the canonical's library (#674)."""
 
 
 def _split_canonical(canonical: str) -> tuple[str, str]:
@@ -199,7 +207,26 @@ def fs_to_canonical(p: Path) -> str:
     return "" if rel_posix == "." else rel_posix
 
 
-def canonical_to_subgen_batch(canonical: str) -> str:
+def worker_prefix(worker: Worker | None, lib: Library) -> str | None:
+    """The subgen-space prefix this worker sees `lib` under (#674).
+
+    An explicit path override (including NOT_MOUNTED -> None) wins; otherwise
+    the library's own subgen_prefix is inherited. No worker means no overrides.
+    """
+    if worker is None:
+        return lib.subgen_prefix
+    if lib.slug in worker.path_overrides:
+        return worker.path_overrides[lib.slug]
+    return lib.subgen_prefix
+
+
+def worker_mounts(worker: Worker | None, canonical: str) -> bool:
+    """Whether `worker` mounts the library that `canonical` belongs to (#674)."""
+    lib = library_for_canonical(canonical)
+    return worker_prefix(worker, lib) is not None
+
+
+def canonical_to_subgen_batch(canonical: str, worker: Worker | None = None) -> str:
     """Form the `directory` query value subgen's /batch expects.
 
     Subgen's compose mounts `/mnt/nas/Media:/media`, so files are at
@@ -216,13 +243,36 @@ def canonical_to_subgen_batch(canonical: str) -> str:
     """
     slug, rel = _split_canonical(canonical)
     lib = _library_by_slug(slug)
-    prefix = lib.subgen_prefix.rstrip("/")
+    raw_prefix = worker_prefix(worker, lib)
+    if raw_prefix is None:
+        raise WorkerNotMountedError(f"worker does not mount library {lib.slug!r}")
+    prefix = raw_prefix.rstrip("/")
     if rel:
         return f"{prefix}/{rel}"
     return prefix + "/"
 
 
-def subgen_to_canonical(subgen_path: str) -> str:
+def match_subgen_path(subgen_path: str, worker: Worker | None = None) -> tuple[Library, str] | None:
+    """Longest-prefix match of a subgen-space path over the libraries `worker`
+    mounts (#674). Returns (library, relative) or None; logs nothing."""
+    p = (subgen_path or "").strip()
+    best: Library | None = None
+    best_len = -1
+    best_prefix = ""
+    for lib in settings.libraries:
+        raw_prefix = worker_prefix(worker, lib)
+        if raw_prefix is None:
+            continue
+        prefix = raw_prefix.rstrip("/")
+        if prefix and (p == prefix or p.startswith(prefix + "/")) and len(prefix) > best_len:
+            best, best_len, best_prefix = lib, len(prefix), prefix
+    if best is None:
+        return None
+    rel = "" if p == best_prefix else p[len(best_prefix) + 1 :].strip("/")
+    return best, rel
+
+
+def subgen_to_canonical(subgen_path: str, worker: Worker | None = None) -> str:
     """Inverse of canonical_to_subgen_batch: map a subgen-space absolute
     path (e.g. `/media/TV/Show/file.mkv`) back to subarr's canonical form
     (`TV/Show/file.mkv`).
@@ -241,13 +291,8 @@ def subgen_to_canonical(subgen_path: str) -> str:
     byte-identical to the previous single-prefix behavior.
     """
     p = (subgen_path or "").strip()
-    best: Library | None = None
-    best_len = -1
-    for lib in settings.libraries:
-        prefix = lib.subgen_prefix.rstrip("/")
-        if prefix and (p == prefix or p.startswith(prefix + "/")) and len(prefix) > best_len:
-            best, best_len = lib, len(prefix)
-    if best is None:
+    matched = match_subgen_path(subgen_path, worker)
+    if matched is None:
         if p:
             # #285 NIT: nothing matched a configured subgen_prefix. We still
             # return a best-effort canonical, but a completion webhook landing
@@ -260,8 +305,7 @@ def subgen_to_canonical(subgen_path: str) -> str:
                 subgen_path,
             )
         return p.strip("/")
-    prefix = best.subgen_prefix.rstrip("/")
-    rel = "" if p == prefix else p[len(prefix) + 1 :].strip("/")
+    best, rel = matched
     if best.slug:
         return f"@{best.slug}/{rel}" if rel else f"@{best.slug}/"
     return rel

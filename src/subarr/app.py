@@ -125,7 +125,12 @@ from .task_health import TaskHealthStore
 from .schedule_store import ScheduleStore
 from .scheduler import Scheduler
 from .single_process import check_single_process
+from .subgen_caps import caps_from_json
 from .subgen_client import SubgenClient
+from .subgen_generations import GenerationStore
+from .subgen_health import WorkerHealthBook
+from .subgen_pool import SubgenPool, make_client_factory
+from .subgen_workers import WorkerRegistry
 
 
 # #157 gap-fill: the process-wide in-process log ring. Installed on the root
@@ -325,7 +330,24 @@ async def lifespan(app_: FastAPI):
         allowlist=parse_cidrs(settings.login_allowlist),
     )
 
-    app_.state.subgen = SubgenClient()
+    registry = WorkerRegistry()
+    app_.state.subgen_workers = registry
+    app_.state.worker_health = WorkerHealthBook()
+    generations = GenerationStore(settings.db_path)
+    app_.state.subgen_generations = generations
+    generations.bump_all([w.id for w in registry.workers])
+    for w in registry.workers:
+        raw = generations.load_caps(w.id)
+        if raw:
+            caps = caps_from_json(raw)
+            if caps is not None:
+                app_.state.worker_health.seed_caps(w.id, caps)
+    app_.state.subgen = SubgenPool(
+        registry.workers,
+        health=app_.state.worker_health,
+        generations=generations,
+        client_factory=make_client_factory(SubgenClient),
+    )
     # Probe subgen capabilities once at boot. The result drives:
     #   - whether the header counter shows queue depth
     #   - whether completion_watcher polls /queue vs the provenance table
@@ -1148,6 +1170,9 @@ async def lifespan(app_: FastAPI):
             pass
         await app_.state.runner.aclose()
         await app_.state.subgen.aclose()
+        subgen_generations = getattr(app_.state, "subgen_generations", None)
+        if subgen_generations is not None:
+            subgen_generations.close()
         await app_.state.integrations.aclose()
         await app_.state.llm.aclose()
         app_.state.scans.close()

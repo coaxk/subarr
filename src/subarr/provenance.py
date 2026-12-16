@@ -42,6 +42,7 @@ SOURCE_BAZARR_EXTERNAL = "bazarr-external"
 # #545: what a completed job produced (subs_generated.outcome, migration 032).
 OUTCOME_WRITTEN = "written"
 OUTCOME_NO_OUTPUT = "no_output"
+OUTCOME_HANDED_OFF = "handed_off"
 
 # #545: how long auto-queue and backfill hold back a file whose last attempt
 # produced no subtitle. A file with no speech will not grow some by waiting, but
@@ -63,6 +64,8 @@ class LedgerEntry:
     completed_at: float | None
     bazarr_scan_triggered_at: float | None
     outcome: str | None = None
+    worker_id: str | None = None
+    submitted_generation: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -111,6 +114,8 @@ class ProvenanceStore:
         sonarr_episode_id: int | None = None,
         radarr_movie_id: int | None = None,
         subgen_version: str | None = None,
+        worker_id: str | None = None,
+        submitted_generation: int | None = None,
     ) -> int:
         with self._lock:
             # #287: dedup OPEN rows. A re-search of a still-in-flight path
@@ -129,8 +134,8 @@ class ProvenanceStore:
             cur = self._conn.execute(
                 "INSERT INTO subs_generated "
                 "(canonical_path, series_id, sonarr_episode_id, radarr_movie_id, "
-                " scan_id, source, subgen_version, queued_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                " scan_id, source, subgen_version, queued_at, worker_id, submitted_generation) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     canonical_path,
                     series_id,
@@ -140,6 +145,8 @@ class ProvenanceStore:
                     source,
                     subgen_version,
                     time.time(),
+                    worker_id,
+                    submitted_generation,
                 ),
             )
             return cur.lastrowid
@@ -151,7 +158,7 @@ class ProvenanceStore:
             rows = self._conn.execute(
                 "SELECT id, canonical_path, series_id, sonarr_episode_id, radarr_movie_id, "
                 "       scan_id, source, subgen_version, queued_at, completed_at, "
-                "       bazarr_scan_triggered_at, outcome "
+                "       bazarr_scan_triggered_at, outcome, worker_id, submitted_generation "
                 "FROM subs_generated WHERE completed_at IS NULL"
             ).fetchall()
         return [LedgerEntry(*r) for r in rows]
@@ -200,7 +207,7 @@ class ProvenanceStore:
             rows = self._conn.execute(
                 "SELECT id, canonical_path, series_id, sonarr_episode_id, radarr_movie_id, "
                 "       scan_id, source, subgen_version, queued_at, completed_at, "
-                "       bazarr_scan_triggered_at, outcome "
+                "       bazarr_scan_triggered_at, outcome, worker_id, submitted_generation "
                 "FROM subs_generated WHERE canonical_path = ? "
                 "ORDER BY queued_at DESC LIMIT ?",
                 (canonical_path, limit),
@@ -212,7 +219,7 @@ class ProvenanceStore:
             rows = self._conn.execute(
                 "SELECT id, canonical_path, series_id, sonarr_episode_id, radarr_movie_id, "
                 "       scan_id, source, subgen_version, queued_at, completed_at, "
-                "       bazarr_scan_triggered_at, outcome "
+                "       bazarr_scan_triggered_at, outcome, worker_id, submitted_generation "
                 "FROM subs_generated ORDER BY queued_at DESC LIMIT ?",
                 (limit,),
             ).fetchall()
@@ -240,7 +247,7 @@ class ProvenanceStore:
             rows = self._conn.execute(
                 "SELECT id, canonical_path, series_id, sonarr_episode_id, radarr_movie_id, "
                 "       scan_id, source, subgen_version, queued_at, completed_at, "
-                "       bazarr_scan_triggered_at, outcome "
+                "       bazarr_scan_triggered_at, outcome, worker_id, submitted_generation "
                 "FROM subs_generated WHERE outcome = 'no_output' "
                 "  AND completed_at IS NOT NULL AND completed_at >= ? "
                 "ORDER BY id",
@@ -285,7 +292,7 @@ class ProvenanceStore:
             rows = self._conn.execute(
                 "SELECT id, canonical_path, series_id, sonarr_episode_id, radarr_movie_id, "
                 "       scan_id, source, subgen_version, queued_at, completed_at, "
-                "       bazarr_scan_triggered_at, outcome "
+                "       bazarr_scan_triggered_at, outcome, worker_id, submitted_generation "
                 "FROM subs_generated "
                 "WHERE completed_at IS NOT NULL "
                 "  AND bazarr_scan_triggered_at IS NULL "
