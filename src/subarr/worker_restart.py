@@ -55,7 +55,7 @@ async def reconcile_worker_restart(
                             listed.add(t["path"])
                 else:
                     queue_read_ok = False
-            except Exception as e:  # noqa: BLE001 — an unreadable restart is still evidence of loss
+            except Exception as e:  # noqa: BLE001 — unreadable: the submitted jobs are left for the feeder
                 queue_read_ok = False
                 log.debug("orphan reconcile: subgen queue fetch failed for worker %s: %s", worker_id, e)
             live_basenames = {os.path.basename(p) for p in listed}

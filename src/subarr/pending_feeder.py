@@ -575,8 +575,9 @@ class PendingQueueFeeder:
             except Exception as exc:  # noqa: BLE001 — reconciliation must not break tick
                 log.warning("queue feeder: duplicate reconciliation failed: %s", exc)
 
-        # #674: one feeder-ordered snapshot (priority DESC, position ASC,
-        # created_at ASC) walked once, so a tick always terminates. Each row is
+        # #674: a lazy keyset walk in feeder order (priority DESC, position ASC,
+        # created_at ASC, id ASC), FEED_PAGE_SIZE rows per read; each key is
+        # strictly after the last, so a tick always terminates. Each row is
         # re-read before it is acted on (see below).
         jobs = _iter_pending_pages(self._store)
 

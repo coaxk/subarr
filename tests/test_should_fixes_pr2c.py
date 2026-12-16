@@ -674,7 +674,7 @@ def test_e17_pending_page_keyset_matches_full_sorted_list(subarr_env, tmp_path):
 
     got = []
     after = None
-    while True:
+    for _guard in range(200):  # 200 rows / 7 per page: a non-advancing key must fail, not hang
         page = store.pending_page(after, 7)
         if not page:
             break
@@ -849,5 +849,34 @@ async def test_e23_multi_tick_readopts_handed_off_pending_row(subarr_env, tmp_pa
         assert row.worker_id == "w2"
         cancels = [r for r in h.request_log["w2"] if r.method == "POST" and r.url.path == "/queue/cancel"]
         assert cancels == []
+    finally:
+        await h.aclose()
+
+
+@pytest.mark.asyncio
+async def test_b11_gone_draining_worker_with_finished_job_completes_drain(subarr_env, tmp_path):
+    # Re-review must-fix: a finished job on an unreachable worker must not stay
+    # SUBMITTED, or the drain of that worker never completes.
+    h = _ControlHarness(
+        tmp_path,
+        [_control_worker("primary"), _control_worker("w2", state="draining", remove_when_drained=True)],
+        name="b11.db",
+    )
+    try:
+        finished = h.submit("TV/Show/ep.mkv", "w2")  # conftest plants a fresh ep.en.srt
+        ledger = h.provenance.record(canonical_path="TV/Show/ep.mkv", scan_id=None)
+
+        assert await h.coordinator.worker_gone("w2") == 0
+        assert h.pending.get(finished.id) is None
+        completed, _outcome = h.fetchone(
+            "SELECT completed_at, outcome FROM subs_generated WHERE id = ?",
+            (ledger,),
+        )
+        assert completed is None  # left for the watcher
+
+        changed = await h.control.drain_tick(queues={"primary": _queue_json()})
+        assert changed is True
+        assert [w.id for w in h.registry.workers] == ["primary"]
+        assert h.pending.has_active() is False
     finally:
         await h.aclose()

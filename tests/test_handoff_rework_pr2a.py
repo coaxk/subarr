@@ -942,8 +942,8 @@ async def test_worker_gone_finished_count_and_raising_jobs(subarr_env, db, pq, p
         moved = await coord.worker_gone("w2")
 
     assert moved == 1
-    assert pq.get(finished.id) == before_finished
-    assert pq.get(finished.id).status == pending_queue.STATUS_SUBMITTED
+    assert before_finished is not None
+    assert pq.get(finished.id) is None
     row0 = pq.get(count0.id)
     assert row0.status == pending_queue.STATUS_PENDING
     assert row0.handed_off_from == "w2"

@@ -343,6 +343,16 @@ class HandoffCoordinator:
             except Exception as exc:  # noqa: BLE001 — one job must not stop the sweep
                 log.warning("subgen hand-off failed for job %s on worker %s: %s", job.id, worker_id, exc)
                 continue
-            if decision in (HAND_OFF, HOLD):
+            if decision == FINISHED:
+                # The feeder never sweeps an unreachable worker, so this is the
+                # only automatic path that clears the row; the completion
+                # watcher still closes the ledger row as written.
+                if self.pending.remove_submitted(job.id, owner=worker_id):
+                    log.info(
+                        "subgen job %s on gone worker %s already finished (subtitle on disk), row dropped",
+                        job.id,
+                        worker_id,
+                    )
+            elif decision in (HAND_OFF, HOLD):
                 moved += 1
         return moved
