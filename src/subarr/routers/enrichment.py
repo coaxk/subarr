@@ -18,6 +18,7 @@ import logging
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel
 
+from .. import subgen_pool
 from ..enrichment import enrich_one
 from ..integrations.llm import LLMError
 from ..integrations.openai_compat import LLMCoolingDown
@@ -41,6 +42,34 @@ async def _gpu_busy(request: Request) -> str | None:
     """Returns a reason string if the GPU is currently busy (= don't run
     LLM), else None. Best-effort: if subgen is unreachable we return None
     (no gating) rather than blocking enrichment entirely."""
+    subgen = request.app.state.subgen
+    if subgen_pool.is_multi_pool(subgen):
+        # #674 / #679: busy when ANY worker is processing. All workers
+        # unreadable -> None (no gating, as for an unreachable subgen).
+        entries = await subgen.queue_all()
+        total = 0
+        found_first = False
+        first_path: str | None = None
+        for entry in entries:
+            q = entry.queue
+            if not isinstance(q, dict):
+                continue
+            proc = q.get("processing") or []
+            if not isinstance(proc, (list, tuple)):
+                proc = []
+            pc = q.get("processing_count")
+            if isinstance(pc, int):
+                total += pc
+            else:
+                total += len(proc)
+            if not found_first and proc:
+                found_first = True
+                first = proc[0]
+                if isinstance(first, dict):
+                    first_path = first.get("path")
+        if total > 0:
+            return f"subgen busy: {total} transcribing ({first_path if found_first else '?'})"
+        return None
     try:
         q = await request.app.state.subgen.queue()
     except SubgenUnavailable:

@@ -136,9 +136,33 @@ _Q_GET = f"{_SELECT} WHERE id = ?"
 _Q_LIST_ALL = f"{_SELECT} ORDER BY priority DESC, position ASC, created_at ASC"
 _Q_LIST_STATUS = f"{_SELECT} WHERE status = ? ORDER BY priority DESC, position ASC, created_at ASC"
 _Q_NEXT = f"{_Q_LIST_STATUS} LIMIT ?"
+_Q_PAGE_FIRST = (
+    f"{_SELECT} WHERE status = ? ORDER BY priority DESC, position ASC, created_at ASC, id ASC LIMIT ?"
+)
+_Q_PAGE_AFTER = (
+    f"{_SELECT} WHERE status = ? AND ("
+    "priority < ? OR (priority = ? AND position > ?) OR "
+    "(priority = ? AND position = ? AND created_at > ?) OR "
+    "(priority = ? AND position = ? AND created_at = ? AND id > ?)"
+    ") ORDER BY priority DESC, position ASC, created_at ASC, id ASC LIMIT ?"
+)
+_Q_RECONCILE_CANDIDATES = (
+    f"{_SELECT} WHERE (status = ? AND (handed_off_from IS NOT NULL OR worker_id IS NOT NULL)) "
+    "OR (status = ? AND handed_off_from IS NOT NULL) "
+    "ORDER BY priority DESC, position ASC, created_at ASC"
+)
 _Q_BUCKET = f"{_SELECT} WHERE status = ? AND priority = ? AND id != ? ORDER BY position ASC, created_at ASC"
 _Q_MINMAX = (
     "SELECT MIN(position), MAX(position) FROM pending_queue WHERE status = ? AND priority = ? AND id != ?"
+)
+_Q_SUBMITTED_FOR = f"{_SELECT} WHERE status = ? AND worker_id = ? ORDER BY position ASC, created_at ASC"
+_Q_SUBMITTED_FOR_PRIMARY = (
+    f"{_SELECT} WHERE status = ? AND (worker_id IS NULL OR worker_id = ?) "
+    "ORDER BY position ASC, created_at ASC"
+)
+_Q_HELD_FOR = f"{_SELECT} WHERE status = ? AND worker_id = ? ORDER BY position ASC, created_at ASC"
+_Q_RELEASE_HOLD = (
+    "UPDATE pending_queue SET worker_id = NULL WHERE id = ? AND status = ? AND worker_id IS NOT NULL"
 )
 
 
@@ -295,6 +319,51 @@ class PendingQueueStore:
             ).fetchall()
         return [_row(r) for r in rows]
 
+    @staticmethod
+    def page_key(job: PendingJob) -> tuple:
+        return (job.priority, job.position, job.created_at, job.id)
+
+    def pending_page(self, after: tuple | None, limit: int) -> list[PendingJob]:
+        """One keyset page of PENDING rows in feeder order with id as the final
+        tiebreak, strictly after the `page_key` of the previous page's last row."""
+        limit = max(0, limit)
+        with self._lock:
+            if after is None:
+                rows = self._conn.execute(
+                    _Q_PAGE_FIRST,
+                    (STATUS_PENDING, limit),
+                ).fetchall()
+            else:
+                priority, position, created_at, job_id = after
+                rows = self._conn.execute(
+                    _Q_PAGE_AFTER,
+                    (
+                        STATUS_PENDING,
+                        priority,
+                        priority,
+                        position,
+                        priority,
+                        position,
+                        created_at,
+                        priority,
+                        position,
+                        created_at,
+                        job_id,
+                        limit,
+                    ),
+                ).fetchall()
+        return [_row(r) for r in rows]
+
+    def reconcile_candidates(self) -> list[PendingJob]:
+        """Rows using a worker field: pending rows held or handed off, and
+        submitted rows handed off from a worker, in list() order."""
+        with self._lock:
+            rows = self._conn.execute(
+                _Q_RECONCILE_CANDIDATES,
+                (STATUS_PENDING, STATUS_SUBMITTED),
+            ).fetchall()
+        return [_row(r) for r in rows]
+
     def active_paths(self) -> set[str]:
         """Canonical paths currently pending or submitted — used by producers
         (scheduler/coverage) to avoid re-queuing what's already in flight in
@@ -360,6 +429,50 @@ class PendingQueueStore:
             )
             return cur.rowcount > 0
 
+    def submitted_for_worker(self, worker_id: str) -> list[PendingJob]:
+        """#674 / #679: SUBMITTED jobs owned by `worker_id`, in position order.
+
+        The primary worker is stored as NULL (D1), and a hold stores the literal
+        "primary" (D2), so "primary" matches both.
+        """
+        with self._lock:
+            if worker_id == "primary":
+                rows = self._conn.execute(
+                    _Q_SUBMITTED_FOR_PRIMARY,
+                    (STATUS_SUBMITTED, "primary"),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    _Q_SUBMITTED_FOR,
+                    (STATUS_SUBMITTED, worker_id),
+                ).fetchall()
+        return [_row(r) for r in rows]
+
+    def held_for(self, worker_id: str) -> list[PendingJob]:
+        """#674 / #679: PENDING rows held for `worker_id`, in position order.
+
+        Matches the stored worker_id literally, so "primary" never matches NULL.
+        """
+        with self._lock:
+            rows = self._conn.execute(
+                _Q_HELD_FOR,
+                (STATUS_PENDING, worker_id),
+            ).fetchall()
+        return [_row(r) for r in rows]
+
+    def release_hold(self, job_id: str) -> bool:
+        """#674 / #679: turn a held PENDING row back into an unassigned one.
+
+        Clears worker_id to NULL; handoff_count is untouched. True only when a
+        row actually changed.
+        """
+        with self._lock:
+            cur = self._conn.execute(
+                _Q_RELEASE_HOLD,
+                (job_id, STATUS_PENDING),
+            )
+            return cur.rowcount > 0
+
     def remove(self, job_id: str) -> bool:
         with self._lock:
             cur = self._conn.execute(
@@ -389,7 +502,14 @@ class PendingQueueStore:
             )
             return cur.rowcount or 0
 
-    def resolve_orphaned_submitted(self, live_subgen_paths: set[str], *, older_than_s: float) -> int:
+    def resolve_orphaned_submitted(
+        self,
+        live_subgen_paths: set[str],
+        *,
+        older_than_s: float,
+        worker=None,
+        skip=None,
+    ) -> int:
         """#336: REMOVE SUBMITTED jobs that subgen no longer reports and that were
         submitted longer ago than `older_than_s` (past the surface-in-/queue grace).
 
@@ -401,23 +521,94 @@ class PendingQueueStore:
         already-done files forever — the zombie churn that piled up orphaned
         SUBMITTED rows and starved the feeder's effective depth. A genuinely lost
         transcription re-surfaces as a coverage gap on the next walk. Returns the
-        number removed."""
+        number removed.
+
+        #674: with `worker` given, only SUBMITTED rows owned by that worker
+        (NULL / "primary" for the primary) are considered and each path is
+        translated with that worker's own prefix mapping. `skip`, when given, is
+        called only for removal candidates; returning True leaves the row in
+        place. With neither worker nor skip, this is the pre-#674 sweep exactly.
+        """
         from .paths import canonical_to_subgen_batch
 
         cutoff = time.time() - older_than_s
+        if worker is None and skip is None:
+            with self._lock:
+                rows = self._conn.execute(
+                    "SELECT id, canonical_path, submitted_at FROM pending_queue WHERE status = ?",
+                    (STATUS_SUBMITTED,),
+                ).fetchall()
+                removed = 0
+                for job_id, canonical_path, submitted_at in rows:
+                    if submitted_at is not None and submitted_at > cutoff:
+                        continue  # within grace — subgen may not have surfaced it yet
+                    if canonical_to_subgen_batch(canonical_path) not in live_subgen_paths:
+                        self._conn.execute("DELETE FROM pending_queue WHERE id = ?", (job_id,))
+                        removed += 1
+                return removed
+
+        if worker is not None:
+            jobs = self.submitted_for_worker(worker.id)
+        else:
+            with self._lock:
+                rows = self._conn.execute(
+                    f"{_SELECT} WHERE status = ? ORDER BY position ASC, created_at ASC",
+                    (STATUS_SUBMITTED,),
+                ).fetchall()
+            jobs = [_row(r) for r in rows]
+
+        candidates: list[str] = []
+        for job in jobs:
+            if job.submitted_at is not None and job.submitted_at > cutoff:
+                continue  # within grace — subgen may not have surfaced it yet
+            try:
+                if worker is not None:
+                    mapped = canonical_to_subgen_batch(job.canonical_path, worker)
+                else:
+                    mapped = canonical_to_subgen_batch(job.canonical_path)
+            except ValueError:
+                # Unmappable (outside root / not mounted): counts as not live.
+                mapped = None
+            if mapped is not None and mapped in live_subgen_paths:
+                continue  # still listed by subgen — not orphaned
+            if skip is not None and skip(job):
+                continue  # caller keeps this row (e.g. it will be handed off)
+            candidates.append(job.id)
+
+        if not candidates:
+            return 0
         with self._lock:
-            rows = self._conn.execute(
-                "SELECT id, canonical_path, submitted_at FROM pending_queue WHERE status = ?",
-                (STATUS_SUBMITTED,),
-            ).fetchall()
             removed = 0
-            for job_id, canonical_path, submitted_at in rows:
-                if submitted_at is not None and submitted_at > cutoff:
-                    continue  # within grace — subgen may not have surfaced it yet
-                if canonical_to_subgen_batch(canonical_path) not in live_subgen_paths:
-                    self._conn.execute("DELETE FROM pending_queue WHERE id = ?", (job_id,))
-                    removed += 1
+            for job_id in candidates:
+                cur = self._conn.execute(
+                    "DELETE FROM pending_queue WHERE id = ? AND status = ?",
+                    (job_id, STATUS_SUBMITTED),
+                )
+                removed += cur.rowcount
             return removed
+
+    def remove_submitted(self, job_id: str, *, owner: str) -> bool:
+        """#674: DELETE a row only while it is still SUBMITTED and owned by
+        `owner` ("primary" matches NULL or the literal "primary"). Returns
+        whether a row was deleted.
+
+        Used by the LOST decision path: the coordinator also reports LOST when
+        the row was already moved by another path (apply_handoff moved nothing),
+        so a plain remove could delete a job that was just handed off.
+        """
+        with self._lock:
+            if owner == "primary":
+                cur = self._conn.execute(
+                    "DELETE FROM pending_queue WHERE id = ? AND status = ? "
+                    "AND (worker_id IS NULL OR worker_id = ?)",
+                    (job_id, STATUS_SUBMITTED, "primary"),
+                )
+            else:
+                cur = self._conn.execute(
+                    "DELETE FROM pending_queue WHERE id = ? AND status = ? AND worker_id = ?",
+                    (job_id, STATUS_SUBMITTED, owner),
+                )
+            return cur.rowcount > 0
 
     def clear(self, status: str | None = None) -> int:
         with self._lock:

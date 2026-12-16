@@ -15,6 +15,7 @@ import logging
 import time
 from typing import AsyncIterator
 
+from . import paths
 from .paths import canonical_to_subgen_batch
 from .scan_store import (
     PATH_STATUS_EMPTY,
@@ -29,8 +30,21 @@ from .scan_store import (
     ScanStore,
 )
 from .subgen_client import SubgenCapabilities, SubgenClient, SubgenUnavailable
+from .subgen_workers import owner_worker_id
 
 log = logging.getLogger(__name__)
+
+_BATCH_ENDPOINT_REQUIRED_MSG = (
+    "Scan submission requires the /batch endpoint, which "
+    "vanilla mccloud/subgen doesn't ship. Switch to "
+    "ghcr.io/coaxk/subarr-subgen for full functionality. "
+    "If you are ALREADY on that image, check the subgen "
+    "container for UPDATE / LAUNCHER_UPDATE / BRANCH: upstream's "
+    "launcher re-downloads subgen.py over the patched one at "
+    "startup, so the image is right and the running code is not "
+    "(subarr-subgen#59). "
+    "See docs at https://github.com/coaxk/subarr#compat-mode"
+)
 
 
 def valid_skip_reasons(body) -> dict[str, int]:
@@ -179,6 +193,11 @@ class ScanRunner:
         # `_tasks`, which already holds the asyncio Tasks. In memory with the
         # same lifetime as _overrides.
         self._path_tasks: dict[str, dict[str, str | None]] = {}
+        # #674: scan id -> storage-form worker id for scans dispatched to a
+        # specific worker. Only scans with a non-None worker are present, so a
+        # primary/default scan leaves this empty (D1). In memory, same lifetime
+        # as _overrides.
+        self._worker_ids: dict[str, str] = {}
         # [#458 follow-on] scans allowed to overrule subgen's skip heuristics
         # entirely -- the image-only-subtitle class, which SKIP_IF_AUDIO_LANGUAGES
         # otherwise refuses forever.
@@ -205,12 +224,41 @@ class ScanRunner:
         """Current subgen client (resolved live for onboarding reload)."""
         return self._subgen_provider()
 
-    def _check_can_scan(self) -> None:
+    def _dispatch_caps(self, worker_id: str | None) -> SubgenCapabilities | None:
+        """Caps for the worker a scan is being dispatched to (#674).
+
+        With no explicit worker and no multi-worker pool this is exactly
+        `caps_provider()` (today's source, byte-identical). Otherwise it is
+        that worker's own caps, never the combined snapshot.
+        """
+        sub = self._subgen
+        if worker_id is None and (not hasattr(sub, "worker") or not hasattr(sub, "multi") or not sub.multi()):
+            return self._caps_provider()
+        return sub.caps(owner_worker_id(worker_id))
+
+    def _check_can_scan(self, worker_id: str | None = None) -> None:
         """Raise CompatModeError when /batch isn't available.
 
         Called at scan submission. Fails fast with a structured reason
         instead of dispatching an async task that errors mid-flight."""
-        caps: SubgenCapabilities | None = self._caps_provider()
+        sub = self._subgen
+        if worker_id is not None and hasattr(sub, "worker"):
+            owner = owner_worker_id(worker_id)
+            health = getattr(sub, "health", None)
+            if health is not None:
+                runtime = health.get(owner)
+                if getattr(runtime, "last_probe_ok", None) is False:
+                    raise CompatModeError(
+                        f"subgen worker '{owner}' is not reachable. "
+                        "Check that worker's container is running and its URL."
+                    )
+            caps: SubgenCapabilities | None = sub.caps(owner)
+            if caps is None:
+                return  # that worker's caps not probed yet — let it proceed
+            if not caps.has_batch:
+                raise CompatModeError(_BATCH_ENDPOINT_REQUIRED_MSG)
+            return
+        caps = self._caps_provider()
         if caps is None:
             return  # caps not probed yet — let it proceed
         if not caps.reachable:
@@ -218,17 +266,7 @@ class ScanRunner:
                 "subgen is not reachable. Check the subgen container is running + SUBGEN_URL points at it."
             )
         if not caps.has_batch:
-            raise CompatModeError(
-                "Scan submission requires the /batch endpoint, which "
-                "vanilla mccloud/subgen doesn't ship. Switch to "
-                "ghcr.io/coaxk/subarr-subgen for full functionality. "
-                "If you are ALREADY on that image, check the subgen "
-                "container for UPDATE / LAUNCHER_UPDATE / BRANCH: upstream's "
-                "launcher re-downloads subgen.py over the patched one at "
-                "startup, so the image is right and the running code is not "
-                "(subarr-subgen#59). "
-                "See docs at https://github.com/coaxk/subarr#compat-mode"
-            )
+            raise CompatModeError(_BATCH_ENDPOINT_REQUIRED_MSG)
 
     async def aclose(self) -> None:
         async with self._lock:
@@ -248,7 +286,10 @@ class ScanRunner:
         ignore_forced: bool = False,
         bypass_skip: bool = False,
         path_tasks: dict[str, str | None] | None = None,
+        worker_id: str | None = None,
     ) -> None:
+        if worker_id is not None:
+            self._worker_ids[scan.id] = worker_id
         if path_tasks:
             self._path_tasks[scan.id] = dict(path_tasks)
         if audio_language_override:
@@ -266,6 +307,7 @@ class ScanRunner:
                 self._path_tasks.pop(sid, None),
                 self._ignore_forced.discard(sid),
                 self._bypass_skip.discard(sid),
+                self._worker_ids.pop(sid, None),
             )
         )
 
@@ -316,6 +358,7 @@ class ScanRunner:
         self._store.save(scan)
         await self._emit(scan_id, {"event": "start", "data": {"id": scan.id, "paths": scan.paths}})
 
+        worker_id = self._worker_ids.get(scan_id)
         for idx, path in enumerate(scan.paths):
             scan.current_index = idx
             result = scan.results[idx]
@@ -325,32 +368,70 @@ class ScanRunner:
             await self._emit(scan_id, {"event": "path_start", "data": {"index": idx, "path": path}})
 
             try:
-                directory = canonical_to_subgen_batch(path)
-                override = self._overrides.get(scan_id)
-                # #633: caps can refresh mid-scan, so the capability is read NOW.
-                task = self._path_tasks.get(scan_id, {}).get(path)
-                if task is not None and not getattr(self._caps_provider(), "per_request_task", False):
-                    task = None
-                status_code, body = await self._subgen.batch(
-                    directory,
-                    reverse=scan.reverse,
-                    audio_language_override=override,
-                    task=task,
-                    ignore_forced=scan_id in self._ignore_forced,
-                    bypass_skip=scan_id in self._bypass_skip,
+                sub = self._subgen
+                worker = None
+                worker_gone_error = None
+                if hasattr(sub, "worker"):
+                    # #674: a worker is addressed in owner form ("primary" when
+                    # the scan carries storage worker None, D1). A worker
+                    # removed while this scan waited raises KeyError here.
+                    try:
+                        worker = sub.worker(owner_worker_id(worker_id))
+                    except KeyError:
+                        owner = owner_worker_id(worker_id)
+                        worker_gone_error = f"subgen worker '{owner}' is no longer configured"
+                if worker_gone_error is not None:
+                    result.status = PATH_STATUS_ERROR
+                    result.error = worker_gone_error
+                else:
+                    # Keep the one-argument call when the subgen object isn't
+                    # pool-aware so a monkeypatched one-arg stub still works.
+                    if worker is None:
+                        directory = canonical_to_subgen_batch(path)
+                    else:
+                        directory = canonical_to_subgen_batch(path, worker)
+                    override = self._overrides.get(scan_id)
+                    # #633: caps can refresh mid-scan, so the capability is read NOW.
+                    task = self._path_tasks.get(scan_id, {}).get(path)
+                    if task is not None and not getattr(
+                        self._dispatch_caps(worker_id), "per_request_task", False
+                    ):
+                        task = None
+                    batch_kw = {
+                        "reverse": scan.reverse,
+                        "audio_language_override": override,
+                        "task": task,
+                        "ignore_forced": scan_id in self._ignore_forced,
+                        "bypass_skip": scan_id in self._bypass_skip,
+                    }
+                    # #674: legacy subgen fakes have no worker_id parameter, so
+                    # the kwarg is passed only for a non-primary worker (D1, D11).
+                    if worker_id is not None:
+                        batch_kw["worker_id"] = worker_id
+                    status_code, body = await sub.batch(directory, **batch_kw)
+                    result.subgen_status_code = status_code
+                    result.subgen_body = body
+                    result.status, _batch_err = classify_batch_outcome(status_code, body)
+                    if _batch_err:
+                        result.error = _batch_err
+                    # [#468] Hand the verdict straight to whoever is tracking this
+                    # path. Swallowing is deliberate: a reporting hook must never
+                    # cost a transcription.
+                    try:
+                        self._outcome_recorder(path, result.status, _batch_err)
+                    except Exception:  # noqa: BLE001
+                        log.debug("outcome_recorder raised for %s", path, exc_info=True)
+            except paths.WorkerNotMountedError:
+                # #674: this worker has no mount path for the file's library.
+                # No /batch request is sent and the outcome recorder is not
+                # called, matching the other error branches.
+                owner = owner_worker_id(worker_id)
+                result.status = PATH_STATUS_ERROR
+                result.error = (
+                    f"subgen worker '{owner}' does not mount this file's library (not mounted); "
+                    "set its path for that library in Settings"
                 )
-                result.subgen_status_code = status_code
-                result.subgen_body = body
-                result.status, _batch_err = classify_batch_outcome(status_code, body)
-                if _batch_err:
-                    result.error = _batch_err
-                # [#468] Hand the verdict straight to whoever is tracking this
-                # path. Swallowing is deliberate: a reporting hook must never
-                # cost a transcription.
-                try:
-                    self._outcome_recorder(path, result.status, _batch_err)
-                except Exception:  # noqa: BLE001
-                    log.debug("outcome_recorder raised for %s", path, exc_info=True)
+                self._error_recorder("WorkerNotMountedError")
             except SubgenUnavailable as e:
                 result.status = PATH_STATUS_ERROR
                 result.error = str(e)

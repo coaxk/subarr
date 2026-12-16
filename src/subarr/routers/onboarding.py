@@ -1027,6 +1027,18 @@ def _apply_progress_to_settings(progress: dict[str, Any]) -> None:
                 # FrozenInstanceError. object.__setattr__ bypasses the
                 # freeze for this deliberate runtime patch.
                 value = coerce(progress[src_key])
+                if settings_attr == "subgen_url":
+                    from .. import subgen_workers
+
+                    saved_workers = subgen_workers.load_workers()[0]
+                    worker = subgen_workers.primary_url_clash(value, saved_workers)
+                    if worker is not None:
+                        log.warning(
+                            "settings flush: subgen_url %r is already used by worker %r; not applied",
+                            value,
+                            worker.name,
+                        )
+                        continue
                 object.__setattr__(settings, settings_attr, value)
                 if settings_attr in LIBRARY_DEFINING_FIELDS:
                     libs_dirty = True

@@ -104,11 +104,13 @@ from .routers import (
     schedule as r_schedule,
     sidecar as r_sidecar,
     subgen_setup as r_subgen_setup,
+    subgen_workers as r_subgen_workers,
     telemetry as r_telemetry,
     updates as r_updates,
     vad as r_vad,
 )
 from . import arena_explain as _arena_explain
+from . import subgen_handoff, subgen_worker_control, worker_restart
 from .arena import AsrRunner
 from .arena_service import ArenaService
 from .arena_store import ArenaStore
@@ -130,7 +132,7 @@ from .subgen_client import SubgenClient
 from .subgen_generations import GenerationStore
 from .subgen_health import WorkerHealthBook
 from .subgen_pool import SubgenPool, make_client_factory
-from .subgen_workers import WorkerRegistry
+from .subgen_workers import WorkerRegistry, owner_worker_id, storage_worker_id
 
 
 # #157 gap-fill: the process-wide in-process log ring. Installed on the root
@@ -566,6 +568,8 @@ async def lifespan(app_: FastAPI):
         subgen_provider=lambda: app_.state.subgen,
         aftercare_store=app_.state.aftercare,
         duration_lookup=_probe_duration_lookup,
+        generations=getattr(app_.state, "subgen_generations", None),
+        worker_caps_provider=lambda wid: app_.state.subgen.caps(wid),
     )
     app_.state.watcher._health = app_.state.task_health  # #157 supervision
     app_.state.watcher.start()
@@ -579,6 +583,37 @@ async def lifespan(app_: FastAPI):
     # it now just activates the supervised loop. target_depth + pause read live
     # from the auto-queue rules so the API can toggle them without a restart.
     app_.state.pending_queue = PendingQueueStore(settings.db_path)
+    # #674: one hand-off coordinator, shared by the feeder's orphan sweep and
+    # the watchdog's restart / gone-worker hooks.
+    app_.state.handoff_coordinator = subgen_handoff.HandoffCoordinator(
+        db_path=settings.db_path,
+        pending=app_.state.pending_queue,
+        pool=app_.state.subgen,
+        registry=app_.state.subgen_workers,
+        generations=app_.state.subgen_generations,
+    )
+
+    async def _rebuild_subgen_pool() -> None:
+        old = app_.state.subgen
+        app_.state.subgen = SubgenPool(
+            app_.state.subgen_workers.workers,
+            health=app_.state.worker_health,
+            generations=app_.state.subgen_generations,
+            client_factory=make_client_factory(SubgenClient),
+        )
+        try:
+            await old.aclose()
+        except Exception as exc:  # noqa: BLE001 — closing the old pool is best-effort
+            log.warning("closing old subgen pool failed: %s", exc)
+
+    app_.state.worker_control = subgen_worker_control.WorkerControl(
+        registry=app_.state.subgen_workers,
+        pool_provider=lambda: app_.state.subgen,
+        pending=app_.state.pending_queue,
+        coordinator=app_.state.handoff_coordinator,
+        on_pool_change=_rebuild_subgen_pool,
+        probe_now=lambda wid: app_.state.subgen_watchdog.probe_worker_now(wid),
+    )
 
     async def _feeder_submit(job) -> None:
         # #573/#570: decide the language here, at submit, for every producer.
@@ -587,11 +622,22 @@ async def lifespan(app_: FastAPI):
         # carries a decision keeps it. Off the loop: it may stat the share.
         from .submission_language import resolve_for_job
 
+        # #674: the feeder sets the chosen worker on a copy of the job (owner
+        # form). Storage form: None = primary (D1).
+        storage = storage_worker_id(getattr(job, "worker_id", None))
+        subgen_obj = getattr(app_.state, "subgen", None)
+        pool_aware = hasattr(subgen_obj, "worker")
+        pool_multi = bool(pool_aware and hasattr(subgen_obj, "multi") and subgen_obj.multi())
+        if not pool_aware or (storage is None and not pool_multi):
+            dispatch_caps = getattr(app_.state, "subgen_caps", None)
+        else:
+            dispatch_caps = subgen_obj.caps(owner_worker_id(storage))
+
         decision = await asyncio.to_thread(
             resolve_for_job,
             job,
             store=getattr(app_.state, "audio_lang", None),
-            caps=getattr(app_.state, "subgen_caps", None),
+            caps=dispatch_caps,
             probe_store=getattr(app_.state, "probe_store", None),
         )
         # #633: the Whisper task per file (a job's own `task` wins; a folder may
@@ -604,19 +650,37 @@ async def lifespan(app_: FastAPI):
             plan_job_dispatch,
             job,
             decision,
-            caps=getattr(app_.state, "subgen_caps", None),
+            caps=dispatch_caps,
             probe_store=getattr(app_.state, "probe_store", None),
             enabled=settings.per_file_task_enabled,
             wanted=settings.per_file_task_wanted,
         )
-        scan = app_.state.scans.create(paths, reverse=False)
+        scan = app_.state.scans.create(paths, reverse=False, worker_id=storage)
         app_.state.runner.start(
             scan,
             audio_language_override=decision.override,
             ignore_forced=job.ignore_forced,
             bypass_skip=decision.bypass_skip,
             path_tasks=path_tasks,
+            worker_id=storage,
         )
+        # #674: the generation the worker is at now; a later bump means the job
+        # was arbitrated (handed off) while it sat in the queue. Best-effort: a
+        # generation read that raises is logged and records None, never blocks
+        # the submit.
+        generations = getattr(app_.state, "subgen_generations", None)
+        if generations is None:
+            gen = None
+        else:
+            try:
+                gen = generations.get(owner_worker_id(storage))
+            except Exception as exc:  # noqa: BLE001
+                log.warning(
+                    "feeder submit: generation read failed for worker %s: %s",
+                    owner_worker_id(storage),
+                    exc,
+                )
+                gen = None
         # Full provenance (series_id carried on the job) so completion_watcher
         # fires Bazarr's scan-disk task the moment subgen finishes (#66/#116 s6).
         app_.state.provenance.record(
@@ -626,6 +690,34 @@ async def lifespan(app_: FastAPI):
             series_id=job.series_id,
             sonarr_episode_id=job.sonarr_episode_id,
             radarr_movie_id=job.radarr_movie_id,  # #368: movie upload provenance
+            worker_id=storage,
+            submitted_generation=gen,
+        )
+
+    def _feeder_adopt(job, worker_id) -> None:
+        # #674: adopting a job already in a worker's queue always writes a
+        # ledger row (today's adopt branch wrote none). worker_id is the
+        # owner form; D1 converts it to the storage form.
+        generations = getattr(app_.state, "subgen_generations", None)
+        gen = None
+        if generations is not None:
+            try:
+                gen = generations.get(owner_worker_id(worker_id))
+            except Exception as exc:  # noqa: BLE001 — generation reads are best-effort
+                log.warning(
+                    "feeder adopt: generation read failed for worker %s: %s",
+                    owner_worker_id(worker_id),
+                    exc,
+                )
+        app_.state.provenance.record(
+            canonical_path=job.canonical_path,
+            scan_id=None,
+            source=SOURCE_SUBGENSCAN,
+            series_id=job.series_id,
+            sonarr_episode_id=job.sonarr_episode_id,
+            radarr_movie_id=job.radarr_movie_id,
+            worker_id=storage_worker_id(worker_id),
+            submitted_generation=gen,
         )
 
     app_.state.queue_feeder = PendingQueueFeeder(
@@ -636,6 +728,11 @@ async def lifespan(app_: FastAPI):
         paused_provider=lambda: app_.state.schedule.get_rules().queue_paused,
         caps_provider=lambda: getattr(app_.state, "subgen_caps", None),
         arena_inflight_provider=lambda: app_.state.arena.inflight_count(),
+        worker_caps_provider=lambda wid: app_.state.subgen.caps(wid),
+        adopt_recorder=_feeder_adopt,
+        generations=getattr(app_.state, "subgen_generations", None),
+        handoff_coordinator=app_.state.handoff_coordinator,
+        worker_control=app_.state.worker_control,
     )
     app_.state.queue_feeder._health = app_.state.task_health  # #157 supervision
     app_.state.queue_feeder.start()
@@ -1006,59 +1103,40 @@ async def lifespan(app_: FastAPI):
     # queue UI can surface the event + reconcile orphaned scan_store
     # entries. Reconciliation hook lives on the watchdog so this module
     # stays decoupled from scan_store + watcher details.
-    from .subgen_watchdog import SubgenWatchdog
+    from .subgen_watchdog import SubgenWatchdog, grace_from_env
 
-    async def _on_subgen_restart(old_caps, new_caps, detected_at):
-        app_.state.subgen_restart_detected_at = detected_at
-        app_.state.subgen_restart_from = {
-            "patch_rev": getattr(old_caps, "subarr_subgen_patch_rev", None),
-            "version": getattr(old_caps, "version", None),
-        }
-        app_.state.subgen_restart_to = {
-            "patch_rev": getattr(new_caps, "subarr_subgen_patch_rev", None),
-            "version": getattr(new_caps, "version", None),
-        }
-        # #229 phase 2: reconcile orphaned scan_store entries. Walks
-        # scan_store for status=ok entries created before the restart
-        # detection, excludes those whose canonical_path appears in
-        # provenance.completed_paths_since (transcription confirmed),
-        # re-tags the rest as PATH_STATUS_ORPHANED with a clear reason.
-        # The Queue UI surfaces them in their own "Lost on restart"
-        # bucket (see queue.py history endpoint).
-        try:
-            scans = app_.state.scans
-            provenance = app_.state.provenance
-            # Look back 24h — anything older than that is from a previous
-            # session anyway. Anything completed_at >= cutoff is "real done".
-            cutoff = detected_at
-            completed = provenance.completed_paths_since(detected_at - 86400)
-            # Evidence: if subgen is reachable and still holds these items in
-            # its queue, it was a blip, not a real restart — don't orphan
-            # them. A genuine restart leaves subgen's queue empty.
-            import os as _os
+    async def _on_worker_restart(worker_id, old_caps, new_caps, detected_at):
+        if worker_id == "primary":
+            app_.state.subgen_restart_detected_at = detected_at
+            app_.state.subgen_restart_from = {
+                "patch_rev": getattr(old_caps, "subarr_subgen_patch_rev", None),
+                "version": getattr(old_caps, "version", None),
+            }
+            app_.state.subgen_restart_to = {
+                "patch_rev": getattr(new_caps, "subarr_subgen_patch_rev", None),
+                "version": getattr(new_caps, "version", None),
+            }
+        # #229 phase 2 / #674: reconcile orphaned scan_store entries for THIS
+        # worker (and, in a multi-worker pool, hand off its lost submitted
+        # jobs first). See worker_restart.reconcile_worker_restart.
+        await worker_restart.reconcile_worker_restart(
+            worker_id=worker_id,
+            detected_at=detected_at,
+            subgen=app_.state.subgen,
+            scans=app_.state.scans,
+            provenance=app_.state.provenance,
+            pending=app_.state.pending_queue,
+            coordinator=app_.state.handoff_coordinator,
+        )
 
-            live_basenames: set[str] = set()
-            try:
-                q = await app_.state.subgen.queue()
-                for t in (q.get("processing") or []) + (q.get("queued") or []):
-                    if isinstance(t, dict) and t.get("path"):
-                        live_basenames.add(_os.path.basename(t["path"]))
-            except Exception as e:
-                log.debug("orphan reconcile: subgen queue fetch failed: %s", e)
-            n = scans.mark_orphaned_before(
-                cutoff,
-                completed_paths=completed,
-                live_basenames=live_basenames,
-            )
-            log.warning(
-                "subgen restart reconciliation: %d in-flight scan_store "
-                "entries marked ORPHANED (provenance confirms %d completed "
-                "in last 24h, preserved as ok)",
-                n,
-                len(completed),
-            )
-        except Exception as e:
-            log.error("subgen restart reconciliation failed: %s", e, exc_info=True)
+    async def _on_worker_gone(worker_id):
+        # #674: a worker unreachable past the grace has its SUBMITTED jobs
+        # handed off (or held) per the arbiter's decision table.
+        await worker_restart.hand_off_gone_worker(
+            worker_id=worker_id,
+            subgen=app_.state.subgen,
+            coordinator=app_.state.handoff_coordinator,
+        )
 
     def _get_caps():
         return getattr(app_.state, "subgen_caps", None)
@@ -1072,7 +1150,11 @@ async def lifespan(app_: FastAPI):
         subgen_provider=lambda: app_.state.subgen,
         get_caps=_get_caps,
         set_caps=_set_caps,
-        on_restart=_on_subgen_restart,
+        on_worker_restart=_on_worker_restart,
+        on_worker_gone=_on_worker_gone,
+        book=getattr(app_.state, "worker_health", None),
+        generations=getattr(app_.state, "subgen_generations", None),
+        grace_s=grace_from_env(),
     )
     app_.state.subgen_watchdog._health = app_.state.task_health  # #157 supervision
     app_.state.subgen_watchdog.start()
@@ -1317,6 +1399,7 @@ app.include_router(r_forced_segment.router)
 app.include_router(r_per_file_task.router)
 app.include_router(r_aftercare.router)
 app.include_router(r_subgen_setup.router)
+app.include_router(r_subgen_workers.router)
 
 
 @app.get("/api/health")
@@ -1352,6 +1435,7 @@ def health_tasks() -> dict:
         ],
         "any_unhealthy": any(t.is_unhealthy for t in states),
         "unhealthy_count": sum(1 for t in states if t.is_unhealthy),
+        "subgen_worker_warnings": r_subgen_workers.worker_warnings(app.state),
         "version": __version__,  # for the "Report a problem" prefill
     }
 

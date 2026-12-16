@@ -7,7 +7,7 @@ import threading
 import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 from . import config, config_store
 
@@ -210,6 +210,44 @@ def worker_to_dict(w: Worker) -> dict:
     return d
 
 
+def normalise_url(url: str) -> str:
+    """Canonical form for duplicate detection: lower-case scheme+host, drop the
+    scheme-default port, keep the path case-sensitively with trailing "/"
+    stripped, and discard query/fragment."""
+    parsed = urlsplit(url.strip())
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    default_port = {"http": 80, "https": 443}.get(scheme)
+    netloc = host
+    if port is not None and port != default_port:
+        netloc = f"{host}:{port}"
+    path = parsed.path.rstrip("/")
+    return urlunsplit((scheme, netloc, path, "", ""))
+
+
+def primary_url_clash(url: str, workers: Sequence[Worker]) -> Worker | None:
+    try:
+        wanted = normalise_url(url)
+    except ValueError:
+        return None
+    for worker in workers:
+        if worker.is_primary:
+            continue
+        try:
+            worker_url = normalise_url(worker.url)
+        except ValueError:
+            continue
+        if worker_url == wanted:
+            return worker
+    return None
+
+
 def _primary_only(primary_url: str) -> tuple[Worker, ...]:
     return (Worker(id=PRIMARY_ID, name="subgen", url=primary_url),)
 
@@ -235,6 +273,16 @@ class WorkerRegistry:
         self._lock = threading.Lock()
         self._workers: tuple[Worker, ...] | None = None
         self.reload()
+        url = config.settings.subgen_url
+        clash = primary_url_clash(url, self.workers)
+        if clash is not None:
+            log.error(
+                "SUBGEN_URL %s is the same as subgen worker %s (%s); both will receive "
+                "jobs as separate workers until one URL changes",
+                url,
+                clash.id,
+                clash.name,
+            )
 
     @property
     def workers(self) -> tuple[Worker, ...]:

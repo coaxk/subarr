@@ -6,6 +6,9 @@ from __future__ import annotations
 
 
 def _enqueue(client, path, source="gaps"):
+    # Stop the app's own feeder loop first: its startup tick can still be
+    # running and would submit the row before the test reads it as pending.
+    client.portal.call(client.app.state.queue_feeder.stop)
     return client.app.state.pending_queue.enqueue(path, source=source)
 
 

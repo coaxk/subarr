@@ -190,6 +190,8 @@ class CompletionWatcher:
         subgen_provider=None,
         aftercare_store=None,
         duration_lookup=None,
+        generations=None,
+        worker_caps_provider=None,
     ):
         # Clients are resolved live so onboarding can swap them on
         # app.state without restarting the watcher. When a bundle_provider
@@ -223,6 +225,17 @@ class CompletionWatcher:
         self._duration_lookup = duration_lookup or (lambda canonical: None)
         # #629: ids for a job queued without them, resolved from the arrs.
         self._arr_ids = ArrIdResolver()
+        # #674 / #679: the generation store + per-worker caps lookup for a
+        # multi-worker pool. Both are optional; without them the watcher falls
+        # back to today's single-queue behaviour.
+        self._generations = generations
+        self._worker_caps_provider = worker_caps_provider
+        # #674 / #679: the last queue dict read per worker in a MULTI pass
+        # (worker id -> queue), used to spot duplicates still queued elsewhere.
+        self._last_queues: dict[str, dict] = {}
+        # #674 / #679: worker ids whose missing-/queue warning was already
+        # logged, so a compat worker does not spam the log every tick.
+        self._warned_no_queue_workers: set[str] = set()
 
     @property
     def _subgen(self):
@@ -372,6 +385,15 @@ class CompletionWatcher:
         pending = self._provenance.pending()
         if not pending:
             return
+        subgen = self._subgen
+        from . import pending_feeder, subgen_pool
+
+        # #674 / #679: a pool-aware, multi-worker subgen polls every worker's
+        # queue once per pass. The single-worker / non-pool path below stays
+        # byte-identical to today's code (D3).
+        if pending_feeder._is_pool_aware(subgen) and subgen_pool.is_multi_pool(subgen):
+            await self._pass_pending_multi(subgen, pending)
+            return
         # Compat-mode check: if subgen lacks /queue, this pass can't work.
         # Log once + bail; v1.x adds the file-watch fallback.
         caps = self._caps_provider()
@@ -422,6 +444,144 @@ class CompletionWatcher:
                 self._record_no_output(entry)
                 continue
             await self.complete_entry(entry, outcome=verdict)
+
+    def _warn_worker_no_queue(self, worker_id: str, pending_count: int) -> None:
+        """#674 / #679: once per worker, say that its /queue is missing.
+
+        Same meaning as the single-worker compat-mode warning: a worker with
+        no /queue cannot be polled, and the common cause is vanilla code
+        running in the image (not necessarily a vanilla image)."""
+        if worker_id in self._warned_no_queue_workers:
+            return
+        log.warning(
+            "completion watcher: subgen worker %s has no /queue endpoint "
+            "(compat mode). %d pending provenance entries won't auto-complete "
+            "via queue polling. Either the worker runs the vanilla upstream "
+            "image, or it IS subarr-subgen but is running vanilla code because "
+            "UPDATE / LAUNCHER_UPDATE / BRANCH made its launcher re-download "
+            "subgen.py over the patched one. File-watch fallback is v1.x.",
+            worker_id,
+            pending_count,
+        )
+        self._warned_no_queue_workers.add(worker_id)
+
+    async def _pass_pending_multi(self, subgen, pending) -> None:
+        """#674 / #679: pending pass over a multi-worker pool.
+
+        Each entry is judged against the queue of the worker that owns it
+        (worker_id NULL = primary). A worker whose queue could not be read is
+        skipped for the whole pass (nothing completed, no verdict). A worker
+        that is disabled or no longer in the pool can no longer be polled: its
+        entry closes as WRITTEN only when a sidecar is on disk, never as
+        no_output. An arbitrated entry belongs to the arbiter and is never
+        recorded as no_output here.
+        """
+        from . import paths, subgen_handoff, subgen_workers
+
+        try:
+            results = await subgen.queue_all(skip_unreachable=True)
+        except Exception as e:  # noqa: BLE001 — subgen down → nothing completed
+            log.debug("subgen queue_all unreachable, skipping pending pass: %s", e)
+            return
+
+        readable: dict[str, dict] = {}
+        for r in results:
+            if r.error is None and isinstance(r.queue, dict):
+                readable[r.worker_id] = r.queue
+        self._last_queues = readable
+
+        listed: dict[str, set[str]] = {}
+        for worker_id, q in readable.items():
+            in_queue: set[str] = set()
+            for t in (q.get("queued") or []) + (q.get("processing") or []):
+                if isinstance(t, dict) and t.get("path"):
+                    in_queue.add(t["path"])
+            listed[worker_id] = in_queue
+
+        enabled_ids = {w.id for w in subgen.enabled()}
+        worker_by_id = {w.id: w for w in subgen.workers}
+
+        for entry in pending:
+            try:
+                owner = subgen_workers.owner_worker_id(entry.worker_id)
+                if owner in readable:
+                    caps = (
+                        self._worker_caps_provider(owner)
+                        if self._worker_caps_provider is not None
+                        else subgen.caps(owner)
+                    )
+                    if caps is not None and caps.reachable and not caps.has_queue:
+                        self._warn_worker_no_queue(owner, len(pending))
+                        continue
+                    try:
+                        mapped = paths.canonical_to_subgen_batch(entry.canonical_path, worker_by_id[owner])
+                    except ValueError:
+                        # Unmappable on this worker (unmounted library / bad
+                        # canonical) means it is not listed in this queue.
+                        mapped = None
+                    if mapped is not None and mapped in listed.get(owner, set()):
+                        continue
+                    arbitrated = self._generations is not None and subgen_handoff.is_arbitrated(
+                        subgen, owner, entry.submitted_generation, self._generations
+                    )
+                    if arbitrated:
+                        if self._find_srt_sidecar(entry.canonical_path, entry.queued_at):
+                            await self.complete_entry(entry, outcome=OUTCOME_WRITTEN)
+                        continue
+                    verdict = self._output_verdict(entry)
+                    if verdict == "wait":
+                        continue
+                    if verdict == OUTCOME_NO_OUTPUT:
+                        self._record_no_output(entry)
+                        continue
+                    await self.complete_entry(entry, outcome=verdict)
+                elif owner in enabled_ids:
+                    # Enabled but its queue was unreadable this pass: skip the
+                    # entry unchanged; the next readable pass decides it.
+                    continue
+                else:
+                    # Disabled or no longer in the pool: never record
+                    # no_output. Only an actual sidecar closes the row.
+                    if self._find_srt_sidecar(entry.canonical_path, entry.queued_at):
+                        await self.complete_entry(entry, outcome=OUTCOME_WRITTEN)
+                    continue
+            except Exception as e:  # noqa: BLE001 — one entry must not stop the pass
+                log.warning(
+                    "completion watcher: pending entry #%s (%s) failed: %s",
+                    getattr(entry, "id", "?"),
+                    getattr(entry, "canonical_path", "?"),
+                    e,
+                )
+                continue
+
+    def queued_duplicates(self, canonical_path: str) -> list[tuple[str, str]]:
+        """#674 / #679: workers whose last-read queue still lists this path in
+        "queued" (never "processing"), in pool worker order.
+
+        Used by the completion webhook to cancel the same file queued on
+        another worker after one worker finished it. A worker with no last
+        queue, an unmappable path, or a non-pool-aware subgen contributes
+        nothing.
+        """
+        from . import paths, pending_feeder
+
+        subgen = self._subgen
+        if not pending_feeder._is_pool_aware(subgen):
+            return []
+        out: list[tuple[str, str]] = []
+        for worker in subgen.workers:
+            q = self._last_queues.get(worker.id)
+            if not isinstance(q, dict):
+                continue
+            try:
+                mapped = paths.canonical_to_subgen_batch(canonical_path, worker)
+            except ValueError:
+                continue
+            for t in q.get("queued") or []:
+                if isinstance(t, dict) and t.get("path") == mapped:
+                    out.append((worker.id, mapped))
+                    break
+        return out
 
     def _output_verdict(self, entry) -> str | None:
         """#545: what a job that has left subgen's queue produced.
@@ -486,7 +646,7 @@ class CompletionWatcher:
         # on the next periodic scan anyway.
         await self._maybe_plex_partial_scan(entry.canonical_path)
 
-    async def complete_by_canonical(self, canonical_path: str) -> int:
+    async def complete_by_canonical(self, canonical_path: str, *, require_sidecar: bool = False) -> int:
         """Push entrypoint (#87): given a canonical path that subgen just
         reported finished via WEBHOOK_URL_COMPLETED, run the completion
         flow for every matching still-pending ledger entry.
@@ -494,11 +654,28 @@ class CompletionWatcher:
         Returns the number of entries completed. Zero is normal and benign
         — it just means the polling pass already handled this path, or the
         path was never tracked by subarr (e.g. a subgen Plex/Tautulli
-        auto-transcribe rather than a subarr-submitted job)."""
+        auto-transcribe rather than a subarr-submitted job).
+
+        #674 / #679: with require_sidecar=True (multi-worker webhook), an entry
+        is completed only when a subtitle sidecar is on disk; otherwise it is
+        left open (a webhook can race the subtitle landing)."""
         matches = [e for e in self._provenance.query_by_path(canonical_path) if e.completed_at is None]
+        if not require_sidecar:
+            for entry in matches:
+                await self.complete_entry(entry)
+            return len(matches)
+        completed = 0
         for entry in matches:
-            await self.complete_entry(entry)
-        return len(matches)
+            if not self._find_srt_sidecar(entry.canonical_path, entry.queued_at):
+                log.info(
+                    "completion: webhook for %s left ledger #%d open: no subtitle on disk yet",
+                    entry.canonical_path,
+                    entry.id,
+                )
+                continue
+            await self.complete_entry(entry, outcome=OUTCOME_WRITTEN)
+            completed += 1
+        return completed
 
     async def _pass_retry_bazarr_notify(self) -> None:
         """Find ledger entries that completed but never successfully fired

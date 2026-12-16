@@ -17,6 +17,7 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
 
 from .. import config as _config
+from .. import subgen_workers
 from ..error_detail import safe_error
 from ..integrations import IntegrationError
 from ..onboarding import _is_masked
@@ -174,6 +175,14 @@ async def save_credentials(name: str, body: CredentialsBody, request: Request) -
         and str(relevant["server_type"]).strip().lower() not in ("auto", "local", "openai", "openrouter")
     ):
         raise HTTPException(400, detail="server_type must be auto, local, openai or openrouter")
+    if svc == "subgen" and "url" in relevant and not env_is_set("subgen_url"):
+        workers_registry = getattr(request.app.state, "subgen_workers", None)
+        if workers_registry is not None:
+            _settings_attr, coerce = schema["url"]
+            value = coerce(relevant["url"])
+            worker = subgen_workers.primary_url_clash(value, workers_registry.workers)
+            if worker is not None:
+                raise HTTPException(422, detail=f"this URL is already used by worker {worker.name!r}")
 
     applied: list[str] = []
     managed_by_env: list[str] = []

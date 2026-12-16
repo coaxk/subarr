@@ -233,7 +233,8 @@ class ProvenanceStore:
         with self._lock:
             rows = self._conn.execute(
                 "SELECT canonical_path FROM subs_generated "
-                "WHERE completed_at IS NOT NULL AND completed_at >= ?",
+                "WHERE completed_at IS NOT NULL AND completed_at >= ? "
+                "  AND (outcome IS NULL OR outcome != 'handed_off')",
                 (since_epoch,),
             ).fetchall()
         return {r[0] for r in rows}
@@ -273,7 +274,8 @@ class ProvenanceStore:
                 "  AND s.completed_at IS NOT NULL AND s.completed_at >= ? "
                 "  AND s.completed_at = ("
                 "      SELECT MAX(t.completed_at) FROM subs_generated t "
-                "      WHERE t.canonical_path = s.canonical_path AND t.completed_at IS NOT NULL"
+                "      WHERE t.canonical_path = s.canonical_path AND t.completed_at IS NOT NULL "
+                "        AND (t.outcome IS NULL OR t.outcome != 'handed_off')"
                 "  )",
                 (since_epoch,),
             ).fetchall()
@@ -298,6 +300,7 @@ class ProvenanceStore:
                 "  AND bazarr_scan_triggered_at IS NULL "
                 "  AND series_id IS NOT NULL "
                 "  AND (outcome IS NULL OR outcome != 'no_output') "
+                "  AND (outcome IS NULL OR outcome != 'handed_off') "
                 "  AND completed_at >= ? "
                 "ORDER BY completed_at DESC",
                 (cutoff,),
