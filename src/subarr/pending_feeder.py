@@ -29,7 +29,7 @@ import time
 from collections.abc import Callable
 from typing import Any
 
-from . import paths, subgen_handoff
+from . import paths, subgen_handoff, subgen_workers
 from .pending_queue import (
     STATUS_ERROR,
     STATUS_PENDING,
@@ -428,9 +428,26 @@ class PendingQueueFeeder:
         # exactly today's sweep and log line.
         if one_worker:
             only_worker = next(iter(readable))
-            n_resolved = self._store.resolve_orphaned_submitted(
-                paths_by_worker[only_worker], older_than_s=ORPHAN_GRACE_S
-            )
+            if pool_aware and only_worker != "primary":
+                worker = worker_by_id[only_worker]
+
+                def skip(job: PendingJob, _w: str = only_worker) -> bool:
+                    return subgen_workers.owner_worker_id(job.worker_id) == _w
+
+                n_resolved = self._store.resolve_orphaned_submitted(
+                    paths_by_worker[only_worker],
+                    older_than_s=ORPHAN_GRACE_S,
+                    worker=worker,
+                )
+                n_resolved += self._store.resolve_orphaned_submitted(
+                    paths_by_worker[only_worker],
+                    older_than_s=ORPHAN_GRACE_S,
+                    skip=skip,
+                )
+            else:
+                n_resolved = self._store.resolve_orphaned_submitted(
+                    paths_by_worker[only_worker], older_than_s=ORPHAN_GRACE_S
+                )
             if n_resolved:
                 log.info(
                     "queue-feeder: resolved %d orphaned SUBMITTED job(s) subgen no longer has",

@@ -90,6 +90,10 @@ class SubgenPool:
     def multi(self) -> bool:
         return len(self.enabled()) > 1
 
+    def legacy_single(self) -> bool:
+        enabled = self.enabled()
+        return not enabled or (len(enabled) == 1 and enabled[0].is_primary)
+
     def worker(self, worker_id: str) -> Worker:
         for w in self._workers:
             if w.id == worker_id:
@@ -289,17 +293,28 @@ class SubgenPool:
 
 
 def is_multi_pool(obj) -> bool:
-    """True only when `obj` is a multi-worker pool (#674, #679).
+    """Whether the worker-aware code paths must be used (#674, #679).
 
-    Requires callable `multi` and `queue_all` attributes and `multi()` true.
-    Any other object — a plain SubgenClient, a test fake with only queue(),
-    None — is False. Never raises (an exception from multi() is False).
+    Answers "must the worker-aware code paths be used": more than one enabled
+    worker, or one enabled worker that is not the primary.
+
+    Requires callable `multi` and `queue_all` attributes. True when `multi()`
+    returns True; otherwise, if `obj` has a callable `legacy_single`, true when
+    `legacy_single()` returns False. Only real booleans count, so a mock whose
+    methods return truthy mocks is not a multi pool. Any other object — a plain SubgenClient, a
+    test fake with only queue(), None — is False. Never raises (an exception
+    is False).
     """
     multi = getattr(obj, "multi", None)
     queue_all = getattr(obj, "queue_all", None)
     if not callable(multi) or not callable(queue_all):
         return False
     try:
-        return bool(multi())
+        if multi() is True:
+            return True
+        legacy_single = getattr(obj, "legacy_single", None)
+        if callable(legacy_single):
+            return legacy_single() is False
+        return False
     except Exception:  # noqa: BLE001 — a broken fake is simply not a multi pool
         return False

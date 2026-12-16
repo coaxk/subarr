@@ -13,7 +13,7 @@ from __future__ import annotations
 import logging
 import os
 
-from . import paths, subgen_handoff
+from . import paths, subgen_handoff, subgen_pool
 
 log = logging.getLogger(__name__)
 
@@ -40,90 +40,117 @@ async def reconcile_worker_restart(
     unexpected error is logged and 0 is returned.
     """
     try:
-        multi = _is_multi(subgen)
-        if not multi:
-            # #674 D3: with one worker (or a non-pool-aware subgen object) this
-            # is exactly the pre-#674 reconciliation body.
+        if _is_multi(subgen):
+            # #674: multi-worker. Resolve this worker's lost submitted jobs first,
+            # then orphan its remaining ok results; handed-off results already have
+            # status handed_off and so are not orphaned.
             completed = provenance.completed_paths_since(detected_at - 86400)
-            live_basenames: set[str] = set()
+            listed: set[str] = set()
             try:
-                q = await subgen.queue()
-                for t in (q.get("processing") or []) + (q.get("queued") or []):
-                    if isinstance(t, dict) and t.get("path"):
-                        live_basenames.add(os.path.basename(t["path"]))
-            except Exception as e:  # noqa: BLE001 — a failed queue read is evidence-poor, not fatal
-                log.debug("orphan reconcile: subgen queue fetch failed: %s", e)
+                q = await subgen.queue(worker_id)
+                if isinstance(q, dict):
+                    for t in (q.get("processing") or []) + (q.get("queued") or []):
+                        if isinstance(t, dict) and t.get("path"):
+                            listed.add(t["path"])
+            except Exception as e:  # noqa: BLE001 — an unreadable restart is still evidence of loss
+                log.debug("orphan reconcile: subgen queue fetch failed for worker %s: %s", worker_id, e)
+            live_basenames = {os.path.basename(p) for p in listed}
+
+            worker = None
+            for w in subgen.workers:
+                if w.id == worker_id:
+                    worker = w
+                    break
+            completed_paths = set(completed)
+            if worker is not None and coordinator is not None:
+                for job in pending.submitted_for_worker(worker_id):
+                    try:
+                        mapped = paths.canonical_to_subgen_batch(job.canonical_path, worker)
+                    except ValueError:
+                        mapped = None
+                    if mapped is not None and mapped in listed:
+                        continue  # restart blip: the job is still listed
+                    try:
+                        decision = await coordinator.resolve_loss(job)
+                    except Exception as exc:  # noqa: BLE001 — one job must not stop reconcile
+                        log.warning(
+                            "restart reconcile: resolve_loss failed for job %s on worker %s: %s",
+                            job.id,
+                            worker_id,
+                            exc,
+                        )
+                        completed_paths.add(job.canonical_path)
+                        continue
+                    if decision == subgen_handoff.FINISHED:
+                        pending.remove_submitted(job.id, owner=worker_id)
+                        completed_paths.add(job.canonical_path)
+                    elif decision == subgen_handoff.LOST:
+                        pending.remove_submitted(job.id, owner=worker_id)
+
             n = scans.mark_orphaned_before(
                 detected_at,
-                completed_paths=completed,
+                completed_paths=completed_paths,
                 live_basenames=live_basenames,
+                only_worker=worker_id,
             )
             log.warning(
-                "subgen restart reconciliation: %d in-flight scan_store "
+                "subgen restart reconciliation for worker %s: %d in-flight scan_store "
                 "entries marked ORPHANED (provenance confirms %d completed "
                 "in last 24h, preserved as ok)",
+                worker_id,
                 n,
                 len(completed),
             )
             return n
 
-        # #674: multi-worker. Resolve this worker's lost submitted jobs first,
-        # then orphan its remaining ok results; handed-off results already have
-        # status handed_off and so are not orphaned.
+        if subgen_pool.is_multi_pool(subgen):
+            completed = provenance.completed_paths_since(detected_at - 86400)
+            listed: set[str] = set()
+            try:
+                q = await subgen.queue(worker_id)
+                if isinstance(q, dict):
+                    for t in (q.get("processing") or []) + (q.get("queued") or []):
+                        if isinstance(t, dict) and t.get("path"):
+                            listed.add(t["path"])
+            except Exception as e:  # noqa: BLE001 — an unreadable restart is still evidence of loss
+                log.debug("orphan reconcile: subgen queue fetch failed for worker %s: %s", worker_id, e)
+            live_basenames = {os.path.basename(p) for p in listed}
+            n = scans.mark_orphaned_before(
+                detected_at,
+                completed_paths=completed,
+                live_basenames=live_basenames,
+                only_worker=worker_id,
+            )
+            log.warning(
+                "subgen restart reconciliation for worker %s: %d in-flight scan_store "
+                "entries marked ORPHANED (provenance confirms %d completed "
+                "in last 24h, preserved as ok)",
+                worker_id,
+                n,
+                len(completed),
+            )
+            return n
+
+        # #674 D3: with one worker (or a non-pool-aware subgen object) this
+        # is exactly the pre-#674 reconciliation body.
         completed = provenance.completed_paths_since(detected_at - 86400)
-        listed: set[str] = set()
+        live_basenames: set[str] = set()
         try:
-            q = await subgen.queue(worker_id)
-            if isinstance(q, dict):
-                for t in (q.get("processing") or []) + (q.get("queued") or []):
-                    if isinstance(t, dict) and t.get("path"):
-                        listed.add(t["path"])
-        except Exception as e:  # noqa: BLE001 — an unreadable restart is still evidence of loss
-            log.debug("orphan reconcile: subgen queue fetch failed for worker %s: %s", worker_id, e)
-        live_basenames = {os.path.basename(p) for p in listed}
-
-        worker = None
-        for w in subgen.workers:
-            if w.id == worker_id:
-                worker = w
-                break
-        completed_paths = set(completed)
-        if worker is not None and coordinator is not None:
-            for job in pending.submitted_for_worker(worker_id):
-                try:
-                    mapped = paths.canonical_to_subgen_batch(job.canonical_path, worker)
-                except ValueError:
-                    mapped = None
-                if mapped is not None and mapped in listed:
-                    continue  # restart blip: the job is still listed
-                try:
-                    decision = await coordinator.resolve_loss(job)
-                except Exception as exc:  # noqa: BLE001 — one job must not stop reconcile
-                    log.warning(
-                        "restart reconcile: resolve_loss failed for job %s on worker %s: %s",
-                        job.id,
-                        worker_id,
-                        exc,
-                    )
-                    completed_paths.add(job.canonical_path)
-                    continue
-                if decision == subgen_handoff.FINISHED:
-                    pending.remove_submitted(job.id, owner=worker_id)
-                    completed_paths.add(job.canonical_path)
-                elif decision == subgen_handoff.LOST:
-                    pending.remove_submitted(job.id, owner=worker_id)
-
+            q = await subgen.queue()
+            for t in (q.get("processing") or []) + (q.get("queued") or []):
+                if isinstance(t, dict) and t.get("path"):
+                    live_basenames.add(os.path.basename(t["path"]))
+        except Exception as e:  # noqa: BLE001 — a failed queue read is evidence-poor, not fatal
+            log.debug("orphan reconcile: subgen queue fetch failed: %s", e)
         n = scans.mark_orphaned_before(
             detected_at,
-            completed_paths=completed_paths,
+            completed_paths=completed,
             live_basenames=live_basenames,
-            only_worker=worker_id,
         )
         log.warning(
-            "subgen restart reconciliation for worker %s: %d in-flight scan_store "
+            "subgen restart reconciliation: %d in-flight scan_store "
             "entries marked ORPHANED (provenance confirms %d completed "
             "in last 24h, preserved as ok)",
-            worker_id,
             n,
             len(completed),
         )

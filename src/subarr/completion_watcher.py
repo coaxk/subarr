@@ -386,12 +386,12 @@ class CompletionWatcher:
         if not pending:
             return
         subgen = self._subgen
-        from . import pending_feeder
+        from . import pending_feeder, subgen_pool
 
         # #674 / #679: a pool-aware, multi-worker subgen polls every worker's
         # queue once per pass. The single-worker / non-pool path below stays
         # byte-identical to today's code (D3).
-        if pending_feeder._is_pool_aware(subgen) and subgen.multi() is True:
+        if pending_feeder._is_pool_aware(subgen) and subgen_pool.is_multi_pool(subgen):
             await self._pass_pending_multi(subgen, pending)
             return
         # Compat-mode check: if subgen lacks /queue, this pass can't work.

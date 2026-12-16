@@ -1019,7 +1019,7 @@ async def subgen_webhook_completed(
     # #674 / #679: a multi-worker pool resolves the worker that sent the
     # webhook and cancels duplicates still queued on the others. The
     # single-worker path below stays byte-identical to today's code (D3).
-    if pending_feeder._is_pool_aware(pool) and pool.multi() is True:
+    if pending_feeder._is_pool_aware(pool) and subgen_pool.is_multi_pool(pool):
         return await _subgen_webhook_completed_multi(payload, request, pool, watcher)
 
     from ..paths import subgen_to_canonical
