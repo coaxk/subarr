@@ -64,7 +64,7 @@ qe = [
 qe-onnx = [
     "onnxruntime>=1.16,<2.0",
     "numpy>=1.24,<3.0",
-    "tokenizers>=0.15,<1.0",
+    "tokenizers>=0.15,<2.0",
     "safetensors>=0.4,<1.0",
     "huggingface_hub>=0.20,<3.0",
 ]
