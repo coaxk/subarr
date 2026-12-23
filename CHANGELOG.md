@@ -7,6 +7,13 @@ breaking config changes.
 
 ## [Unreleased]
 
+## [2.7.34] - 2026-12-24
+
+**The image picks up the Debian security update for shadow.**
+
+### Security
+- **OS packages refreshed (#713).** The 2.7.33 image ships `passwd` and `login.defs` at `1:4.17.4-2+deb13u1`. Debian has since published `1:4.17.5-0+deb13u1` in its security pocket. This release rebuilds the 2.7.33 code against current packages, with no code change. Measured against the published artifact rather than a fresh build: `apt-get -s upgrade` inside `ghcr.io/coaxk/subarr:2.7.33` on 2026-12-24.
+
 ## [2.7.33] - 2026-12-13
 
 **The Queue page says why a job is waiting on subgen, and a file with no audio is no longer reported as removed.**
