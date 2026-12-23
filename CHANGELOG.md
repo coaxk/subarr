@@ -7,6 +7,16 @@ breaking config changes.
 
 ## [Unreleased]
 
+### Fixed
+- **subarr no longer polls subgen's queue every 5 seconds while it has nothing to feed (#698).** The queue feeder checks its own list first and asks subgen only when a job is pending, submitted or still being handed over. On an idle pair this removes about 700 of the 930 `GET /queue` lines an hour from subgen's log. New jobs start as quickly as before.
+
+## [2.7.34] - 2026-12-24
+
+**The image picks up the Debian security update for shadow.**
+
+### Security
+- **OS packages refreshed (#713).** The 2.7.33 image ships `passwd` and `login.defs` at `1:4.17.4-2+deb13u1`. Debian has since published `1:4.17.5-0+deb13u1` in its security pocket. This release rebuilds the 2.7.33 code against current packages, with no code change. Measured against the published artifact rather than a fresh build: `apt-get -s upgrade` inside `ghcr.io/coaxk/subarr:2.7.33` on 2026-12-24.
+
 ## [2.7.33] - 2026-12-13
 
 **The Queue page says why a job is waiting on subgen, and a file with no audio is no longer reported as removed.**
@@ -29,7 +39,6 @@ breaking config changes.
 - **A movie whose plain `Movie.srt` Bazarr records as English is no longer listed as a gap (#684).** subarr takes a sidecar's language from its filename, so a `.srt` with no language code read `srt no-lang` even when Bazarr had already read the file and indexed it as English. For movies subarr has probed, it now asks Bazarr about those files. When Bazarr lists that exact file (same folder, same byte size) as non-forced English and is not asking for English, the row is marked `via Bazarr`, hidden by default, and never queued automatically. A `via Bazarr` chip in the Coverage filter bar shows or hides those rows, and the open-gaps tile says how many there are. A plain `.srt` Bazarr records in another language stays a gap, and its tooltip names that language. `GET /api/coverage` gains `hide_via_bazarr` (default true) and `totals.via_bazarr`.
 
 ### Fixed
-- **subarr no longer polls subgen's queue every 5 seconds while it has nothing to feed (#698).** The queue feeder checks its own list first and asks subgen only when a job is pending, submitted or still being handed over. On an idle pair this removes about 700 of the 930 `GET /queue` lines an hour from subgen's log. New jobs start as quickly as before.
 - **subarr no longer assumes the connected subgen runs stable-ts (#695).** subarr-subgen images from `2026.12.4` run faster-whisper alone. subarr reads which engine subgen has from its `/status` version string, the Tuning Lab lists the Stable-TS controls only when subgen has them or subarr cannot tell, and the compose templates no longer set `CUSTOM_REGROUP`.
 
 ## [2.7.31] - 2026-12-07
