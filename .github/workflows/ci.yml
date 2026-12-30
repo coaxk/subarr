@@ -115,6 +115,18 @@ jobs:
       - run: pip install --require-hashes -r requirements.txt
       - run: pip install --no-deps -e .
       - run: pip check
+      # A re-lock keeps valid pins, so any change means pyproject.toml moved
+      # without the lock: an added extra, a dropped or a missing package. Hashes
+      # are left out because a late wheel upload adds one to an unchanged pin.
+      - name: the lock must match pyproject.toml
+        run: |
+          grep -v -- '--hash=' requirements.txt > /tmp/committed.txt
+          scripts/lock-requirements.sh
+          grep -v -- '--hash=' requirements.txt > /tmp/relocked.txt
+          diff -u /tmp/committed.txt /tmp/relocked.txt || {
+            echo "::error::requirements.txt is out of date, run scripts/lock-requirements.sh"
+            exit 1
+          }
       - run: |
           for extra in vad lid qe-onnx; do
             PYTHONPATH=src python scripts/check_extra.py "$extra"

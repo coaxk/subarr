@@ -29,8 +29,8 @@ lives in [docs/release-procedure.md](docs/release-procedure.md). Short form:
 **Python dependencies are locked.** The image installs `requirements.txt`, a
 hashed lock, so a rebuild for OS packages leaves the Python packages alone.
 After changing a dependency in `pyproject.toml` run `scripts/lock-requirements.sh`
-(`--upgrade-package NAME` moves one pin, `--upgrade` moves all of them). Moved
-pins are a code change and need the normal soak. CI fails when the lock and
+(`--upgrade-package NAME` moves one pin, `--upgrade` moves all of them). Dependabot
+PRs move pins too. Moved pins are a code change and need the normal soak. CI fails when the lock and
 `pyproject.toml` disagree, and pip-audit checks the lock weekly and on every PR.
 
 Telemetry/worker side has its own runbook:
