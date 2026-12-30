@@ -94,6 +94,11 @@ jobs:
           pip install -e .
           pip freeze --exclude-editable > requirements-audit.txt
           pip-audit --strict --desc -r requirements-audit.txt
+      - name: pip-audit on the lock the image ships
+        # Pins do not move by themselves, so this is what says one has gone bad.
+        # Fix with scripts/lock-requirements.sh --upgrade-package NAME.
+        if: always()
+        run: pip-audit --strict --desc --require-hashes --disable-pip -r requirements.txt
 
   semgrep:
     name: semgrep (pattern security)

@@ -32,6 +32,7 @@ src/subarr/static/v1/**/*.html text eol=lf
 # naming the script rather than the cause. CI checks out LF so it never sees
 # this; only local builds break. Same reasoning as the .githooks pin below.
 *.sh text eol=lf
+requirements.txt text eol=lf
 
 # Git hooks are POSIX sh — pin to LF so a CRLF shebang (#!/bin/sh\r) can't
 # break execution on Linux/macOS (incl. CI clones).

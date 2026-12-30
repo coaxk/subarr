@@ -7,6 +7,9 @@ breaking config changes.
 
 ## [Unreleased]
 
+### Changed
+- **The image installs its Python packages from a hashed lock.** An OS-security rebuild now changes OS packages only. The 2.7.34 rebuild also moved 13 Python packages, including starlette, fastapi and uvicorn, because nothing held them.
+
 ### Fixed
 - **subarr no longer polls subgen's queue every 5 seconds while it has nothing to feed (#698).** The queue feeder checks its own list first and asks subgen only when a job is pending, submitted or still being handed over. On an idle pair this removes about 700 of the 930 `GET /queue` lines an hour from subgen's log. New jobs start as quickly as before.
 

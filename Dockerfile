@@ -46,6 +46,13 @@ RUN echo "apt-refresh=${APT_REFRESH}" \
 
 WORKDIR /app
 
+# The Python packages come from a hashed lock, so a rebuild for OS packages moves
+# OS packages only. Without it the 2.7.34 security rebuild also moved starlette,
+# fastapi and uvicorn. Move pins with scripts/lock-requirements.sh, which also
+# names the extras baked in here ([vad], [qe-onnx], [lid], described below).
+COPY requirements.txt ./
+RUN pip install --no-cache-dir --require-hashes -r requirements.txt
+
 # Install build deps only if/when we add native wheels. Keep image lean for now.
 COPY pyproject.toml ./
 COPY src/ ./src/
@@ -78,7 +85,7 @@ COPY src/ ./src/
 # ensurepip is cleared too, or `python -m ensurepip` restores pip 25.0.1 from
 # the wheel bundled in the stdlib — the ORIGINAL vulnerable version, which
 # trivy never flagged because it does not scan inside .whl files.
-RUN pip install --no-cache-dir ".[vad,qe-onnx,lid]" \
+RUN pip install --no-cache-dir --no-deps . \
     && pip uninstall -y pip \
     && rm -rf /usr/local/lib/python3.12/ensurepip/_bundled
 
