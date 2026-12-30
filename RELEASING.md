@@ -26,5 +26,12 @@ lives in [docs/release-procedure.md](docs/release-procedure.md). Short form:
    draft instead of the release you just cut.
 6. After a 7-day clean soak, promote to `:stable` (see the full doc).
 
+**Python dependencies are locked.** The image installs `requirements.txt`, a
+hashed lock, so a rebuild for OS packages leaves the Python packages alone.
+After changing a dependency in `pyproject.toml` run `scripts/lock-requirements.sh`
+(`--upgrade-package NAME` moves one pin, `--upgrade` moves all of them). Moved
+pins are a code change and need the normal soak. CI fails when the lock and
+`pyproject.toml` disagree, and pip-audit checks the lock weekly and on every PR.
+
 Telemetry/worker side has its own runbook:
 [subarr-telemetry RUNBOOK.md](https://github.com/coaxk/subarr-telemetry/blob/main/RUNBOOK.md).
